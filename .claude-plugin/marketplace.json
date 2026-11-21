@@ -1,0 +1,15 @@
+{
+  "name": "decksmd",
+  "description": "DecksMD flashcards for Claude: make decks from conversations and documents and save them to your Obsidian vault.",
+  "owner": {
+    "name": "DecksMD",
+    "url": "https://decksmd.app"
+  },
+  "plugins": [
+    {
+      "name": "decksmd",
+      "source": "./",
+      "description": "Make flashcards from your conversation or documents, edit them in the chat, and save them to your Obsidian vault as a DecksMD deck."
+    }
+  ]
+}

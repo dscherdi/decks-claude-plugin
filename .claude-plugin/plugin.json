@@ -1,0 +1,20 @@
+{
+  "name": "decksmd",
+  "displayName": "DecksMD",
+  "version": "0.1.0",
+  "description": "Make flashcards from your conversation or documents, edit them in the chat, and save them to your Obsidian vault as a DecksMD deck.",
+  "author": {
+    "name": "DecksMD",
+    "url": "https://decksmd.app"
+  },
+  "homepage": "https://decksmd.app",
+  "repository": "https://github.com/dscherdi/decks-claude-plugin",
+  "license": "AGPL-3.0-or-later",
+  "keywords": [
+    "flashcards",
+    "spaced repetition",
+    "obsidian",
+    "decksmd",
+    "study"
+  ]
+}
