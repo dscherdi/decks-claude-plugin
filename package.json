@@ -1,11 +1,11 @@
 {
   "name": "decksmd-claude-plugin",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "Claude plugin that turns conversations and documents into DecksMD flashcard decks in an Obsidian vault",
   "type": "module",
   "license": "AGPL-3.0-or-later",
-  "decksCoreRef": "d0c1461ca7c53bec4b43006e65757d8e3399a775",
+  "decksCoreRef": "685826e9ca466bd4a9b1b5c6d86e764f6746a7b5",
   "scripts": {
     "build": "node build.mjs",
     "check": "node .core/node_modules/typescript/bin/tsc --noEmit -p tsconfig.json",

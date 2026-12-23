@@ -2,13 +2,9 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { FlashcardParser, type ParsedFlashcard } from "@decks/core-src/services/FlashcardParser";
+import { contentCardId } from "@decks/core-src/services/FlashcardSynchronizer";
 import { wantsReverseCards } from "@decks/core-src/utils/frontmatter";
 import { cardIdForKey, isIdKey } from "@decks/core-src/utils/anchors";
-import {
-  generateClozeFlashcardId,
-  generateFlashcardId,
-  generateReverseFlashcardId,
-} from "@decks/core-src/utils/hash";
 
 interface Options {
   note: string;
@@ -183,16 +179,8 @@ function withReverseCards(cards: ParsedFlashcard[], reverse: boolean): ParsedFla
   return [...cards, ...reversed];
 }
 
-function contentId(card: ParsedFlashcard): string {
-  if (card.isReverse) return generateReverseFlashcardId(card.back);
-  if (card.type === "cloze" || card.type === "image-occlusion") {
-    return generateClozeFlashcardId(card.front, card.clozeText ?? "", card.clozeOrder ?? 0);
-  }
-  return generateFlashcardId(card.front);
-}
-
 function identityOf(card: ParsedFlashcard): string {
-  return card.anchorKey ? `marker:${card.anchorKey}${card.isReverse ? ":r" : ""}` : contentId(card);
+  return card.anchorKey ? `marker:${card.anchorKey}${card.isReverse ? ":r" : ""}` : contentCardId(card);
 }
 
 function parseNote(content: string, options: Options, deckName: string): ParsedFlashcard[] {
@@ -244,7 +232,7 @@ function otherDeckIds(vault: string, ownFiles: Set<string>, settings: DecksSetti
     if (!content.includes(bareTag) || !noteDeckTag(content, settings.deckTag)) continue;
     for (const card of parseNote(content, options, basename(file, ".md"))) {
       const carried = card.anchorKey && isIdKey(card.anchorKey) ? cardIdForKey(card.anchorKey) : null;
-      for (const id of [carried, contentId(card)]) if (id && !ids.has(id)) ids.set(id, path);
+      for (const id of [carried, contentCardId(card)]) if (id && !ids.has(id)) ids.set(id, path);
     }
   }
   return ids;
@@ -332,7 +320,7 @@ function check(options: Options): Report {
     const owner = card.anchorKey ? markerOwners.get(identity) : undefined;
     if (owner !== undefined) {
       errors.push(`Cards ${owner} and ${index + 1} carry the same marker, so Decks treats card ${index + 1} as a new card. Keep the marker only on the card it came from.`);
-      identity = contentId(card);
+      identity = contentCardId(card);
     } else if (card.anchorKey) markerOwners.set(identity, index + 1);
     return {
       number: index + 1,
@@ -366,7 +354,7 @@ function check(options: Options): Report {
     const elsewhere = otherDeckIds(vault, ownFiles, settings, options);
     for (const [index, card] of cards.entries()) {
       if (card.anchorKey) continue;
-      const other = elsewhere.get(contentId(card));
+      const other = elsewhere.get(contentCardId(card));
       if (other) {
         errors.push(`Card ${index + 1}'s front "${oneLine(card.front, 50)}" is already a card in "${other}". Decks treats them as one card, which stays in that deck. Add context to the front to make it a card of its own.`);
       }

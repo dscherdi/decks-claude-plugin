@@ -1,4 +1,4 @@
-// Built from src/check-note.ts and decks-core d0c1461ca7c53bec4b43006e65757d8e3399a775 by build.mjs. Edit the source, not this file.
+// Built from src/check-note.ts and decks-core 685826e9ca466bd4a9b1b5c6d86e764f6746a7b5 by build.mjs. Edit the source, not this file.
 import { createRequire as __createRequire } from "node:module";
 const require = __createRequire(import.meta.url);
 var __create = Object.create;
@@ -7504,6 +7504,36 @@ function questionBindingKey(id) {
 // .core/src/utils/cloze-scanner.ts
 var CLOZE_SOURCE = "==((?:(?!==).)+)==";
 var INLINE_CODE_SOURCE = "(`+)(?:(?!\\1)[\\s\\S])*?\\1";
+var FENCE_OPEN = /^(?:(?:[-*+]|\d+[.)])[ \t]+)*(`{3,}|~{3,})(.*)$/;
+var FENCE_CLOSE = /^(`{3,}|~{3,})$/;
+var QUOTE_MARKS = /^(?:[ \t]*>)*/;
+var MARKDOWN_FENCE = /^\s*ad-/i;
+var DRAWN_FENCE = /^\s*(?:mermaid|decks-)/i;
+var OPERAND_END = /[\p{L}\p{N}_)\]}!]/u;
+var WORD = /[\p{L}\p{N}_]/u;
+var QUOTES = "\"'`";
+function lineKinds(lines) {
+  const open = [];
+  return lines.map((line) => {
+    const prefix = QUOTE_MARKS.exec(line)?.[0] ?? "";
+    const quotes = prefix.split(">").length - 1;
+    while (open.length > 0 && quotes < open[open.length - 1].quotes) open.pop();
+    const text = line.slice(prefix.length).trim();
+    const current = open[open.length - 1];
+    if (current) {
+      const close = quotes === current.quotes ? FENCE_CLOSE.exec(text) : null;
+      if (close && close[1][0] === current.mark[0] && close[1].length >= current.mark.length) {
+        open.pop();
+        return "fence";
+      }
+      if (!current.markdown) return current.drawn ? "fence" : "code";
+    }
+    const fence = FENCE_OPEN.exec(text);
+    if (!fence || fence[1][0] === "`" && fence[2].includes("`")) return "text";
+    open.push({ mark: fence[1], quotes, markdown: MARKDOWN_FENCE.test(fence[2]), drawn: DRAWN_FENCE.test(fence[2]) });
+    return "fence";
+  });
+}
 function inlineCodeSpans(line) {
   const spans = [];
   const regex = new RegExp(INLINE_CODE_SOURCE, "g");
@@ -7515,27 +7545,419 @@ function inlineCodeSpans(line) {
 }
 function scanLineDeletions(line) {
   const out = [];
+  if (!line.includes("==")) return out;
   const spans = inlineCodeSpans(line);
   const regex = new RegExp(CLOZE_SOURCE, "g");
   let match;
   while ((match = regex.exec(line)) !== null) {
-    const start = match.index;
-    if (spans.some(([from, to]) => start >= from && start < to)) continue;
-    out.push({ text: match[1], start, end: start + match[0].length });
+    const { index } = match;
+    if (spans.some(([from, to]) => index >= from && index < to)) continue;
+    out.push({ text: match[1], start: index, end: index + match[0].length });
   }
   return out;
 }
-function scanClozeDeletions(source) {
+function opensInCode(line, at) {
+  if (!/\S/.test(line.charAt(at + 2))) return false;
+  const before = line.charAt(at - 1);
+  if (before === "" || !QUOTES.includes(before)) return !OPERAND_END.test(before);
+  return line.slice(0, at).split(before).length % 2 === 0;
+}
+function closesInCode(line, at) {
+  return /\S/.test(line.charAt(at - 1)) && !WORD.test(line.charAt(at + 2));
+}
+function scanCodeLine(line) {
   const out = [];
+  if (!line.includes("==")) return out;
+  const markers = [...line.matchAll(/=+/g)].filter(([run]) => run.length === 2).map((run) => run.index);
+  let end = 0;
+  markers.forEach((start, i) => {
+    if (start < end || !opensInCode(line, start)) return;
+    const close = markers.slice(i + 1).find((at) => closesInCode(line, at));
+    if (close === void 0) return;
+    end = close + 2;
+    out.push({ text: line.slice(start + 2, close), start, end });
+  });
+  return out;
+}
+function lineScanner(kind) {
+  if (kind === "text") return scanLineDeletions;
+  return kind === "code" ? scanCodeLine : () => [];
+}
+function scan(source) {
+  const deletions = [];
+  const keyed = [];
+  if (!source.includes("==")) return { deletions, keyed, earlier: 0 };
   const lines = source.split("\n");
-  let order = 0;
-  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
-    const onLine = scanLineDeletions(lines[lineIndex]);
-    onLine.forEach((d, indexInLine) => {
-      out.push({ ...d, order: order++, lineIndex, indexInLine });
+  const kinds = lineKinds(lines);
+  const later = [];
+  lines.forEach((line, lineIndex) => {
+    const counted = scanLineDeletions(line);
+    const first = keyed.length;
+    keyed.push(...counted.map((d) => d.text));
+    lineScanner(kinds[lineIndex])(line).forEach((d, indexInLine) => {
+      const at = counted.findIndex((c) => c.start === d.start && c.end === d.end);
+      const deletion = { ...d, order: deletions.length, keyOrder: first + at, lineIndex, indexInLine, inCode: kinds[lineIndex] === "code" };
+      deletions.push(deletion);
+      if (at < 0) later.push(deletion);
     });
+  });
+  const earlier = keyed.length;
+  for (const deletion of later) deletion.keyOrder = keyed.push(deletion.text) - 1;
+  return { deletions, keyed, earlier };
+}
+function scanClozeDeletions(source) {
+  return scan(source).deletions;
+}
+function hasClozeDeletion(source) {
+  return scanClozeDeletions(source).length > 0;
+}
+
+// .core/src/utils/comments.ts
+var CODE_FENCE = /^(`{3,}|~{3,})/;
+function fencedLines(lines) {
+  let open = false;
+  return lines.map((line) => {
+    if (!CODE_FENCE.test(line.trim())) return open;
+    open = !open;
+    return true;
+  });
+}
+function findComments(text) {
+  if (!text.includes("%%")) return [];
+  const fenced = fencedLines(text.split("\n"));
+  const starts = [0];
+  for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) starts.push(i + 1);
+  const lineOf = (offset) => {
+    let low = 0;
+    let high = starts.length - 1;
+    while (low < high) {
+      const mid = low + high + 1 >> 1;
+      if (starts[mid] <= offset) low = mid;
+      else high = mid - 1;
+    }
+    return low;
+  };
+  const spans = [];
+  const pattern = /%%([\s\S]*?)%%/g;
+  for (let match = pattern.exec(text); match; match = pattern.exec(text)) {
+    if (fenced[lineOf(match.index)]) {
+      pattern.lastIndex = match.index + 2;
+      continue;
+    }
+    spans.push({ start: match.index, end: match.index + match[0].length, inner: match[1] });
+  }
+  return spans;
+}
+function replaceComments(text, replace) {
+  let out = "";
+  let last = 0;
+  for (const span of findComments(text)) {
+    out += text.slice(last, span.start) + replace(span);
+    last = span.end;
+  }
+  return out + text.slice(last);
+}
+
+// .core/src/utils/tag-syntax.ts
+var TAG_SOURCE = "(?:^|\\s)#([\\p{L}\\p{N}_/-]*[\\p{L}_/-][\\p{L}\\p{N}_/-]*)";
+
+// .core/src/utils/inline-cards.ts
+var MASK = "\0";
+var SPAN_PATTERNS = [
+  ["comment", /%%(?:(?!%%).)*%%/g],
+  ["html", /<!--(?:(?!-->).)*-->/g],
+  ["math", /\$\$(?:(?!\$\$).)+\$\$|\$[^$\n]+\$/g],
+  ["highlight", /==(?:(?!==).)+==/g],
+  ["link", /!?\[\[[^\]\n]*\]\]|!?\[[^\]\n]*\]\([^)\n]*\)/g],
+  ["dataview", /\[[^[\]\n]*::[^[\]\n]*\]|\([^()\n]*::[^()\n]*\)/g]
+];
+function inertSpans(line) {
+  const spans = inlineCodeSpans(line).map(([start, end]) => ({ start, end, kind: "code" }));
+  let masked = maskRanges(line, spans);
+  for (const [kind, pattern] of SPAN_PATTERNS) {
+    const found = [];
+    const regex = new RegExp(pattern.source, "g");
+    for (let m = regex.exec(masked); m !== null; m = regex.exec(masked)) {
+      if (m[0].length === 0) {
+        regex.lastIndex++;
+        continue;
+      }
+      found.push({ start: m.index, end: m.index + m[0].length, kind });
+    }
+    masked = maskRanges(masked, found);
+    spans.push(...found);
+  }
+  return { masked, spans };
+}
+function maskRanges(text, ranges) {
+  if (ranges.length === 0) return text;
+  const chars = text.split("");
+  for (const { start, end } of ranges) for (let i = start; i < end; i++) chars[i] = MASK;
+  return chars.join("");
+}
+var LEAD_REGEX = /^([ \t]*)((?:[-*+]|\d+[.)])[ \t]+)?/;
+var TASK_REGEX = /^\[.\][ \t]/;
+var HEADING_REGEX = /^#{1,6}\s/;
+var TABLE_ROW_REGEX = /^\|.*\|$/;
+var SR_COMMENT_REGEX = /<!--SR:[^>]*-->/g;
+var BLOCK_REF_REGEX = /[ \t]+\^[A-Za-z0-9-]+[ \t]*$/;
+var BR_REGEX2 = /<br\s*\/?>/gi;
+function findDelimiter(masked, from, delimiters) {
+  const order = [
+    [delimiters.twoWay, true],
+    [delimiters.oneWay, false]
+  ];
+  for (let p = from; p < masked.length; p++) {
+    for (const [delimiter, twoWay] of order) {
+      if (!masked.startsWith(delimiter, p)) continue;
+      if (masked[p - 1] === delimiter[0]) continue;
+      if (masked[p + delimiter.length] === delimiter[delimiter.length - 1]) continue;
+      return { start: p, delimiter, twoWay };
+    }
+  }
+  return null;
+}
+function cleanSide(text, masked, spans, offset, notes, tags, isBack) {
+  const remove = [];
+  for (const span of spans) {
+    const start = span.start - offset;
+    const end = span.end - offset;
+    if (start < 0 || end > text.length) continue;
+    if (span.kind === "comment") {
+      const inner = text.slice(start + 2, end - 2).trim();
+      if (inner && !isAnchorCommentBody(inner)) notes.push(inner);
+      remove.push({ start, end });
+    } else if (span.kind === "html" && isBack && /^<!--SR:/.test(text.slice(start, end))) {
+      remove.push({ start, end });
+    }
+  }
+  const tagRegex = new RegExp(TAG_SOURCE, "gu");
+  for (let m = tagRegex.exec(masked); m !== null; m = tagRegex.exec(masked)) {
+    tags.push(m[1]);
+    remove.push({ start: m.index, end: m.index + m[0].length });
+  }
+  let out = "";
+  let at = 0;
+  for (const range of remove.sort((a, b) => a.start - b.start)) {
+    if (range.start < at) continue;
+    out += text.slice(at, range.start).replace(/[ \t]+$/, range.end < text.length ? " " : "");
+    at = range.end;
+  }
+  out += text.slice(at);
+  out = stripAnchorTokens(out);
+  if (isBack) out = out.replace(SR_COMMENT_REGEX, "").replace(BLOCK_REF_REGEX, "");
+  return out.replace(/[ \t]{2,}/g, " ").trim();
+}
+function splitInlineCard(line, delimiters) {
+  const trimmed = line.trim();
+  if (trimmed === "" || HEADING_REGEX.test(trimmed) || trimmed.startsWith(">")) return null;
+  if (TABLE_ROW_REGEX.test(trimmed)) return null;
+  const lead = LEAD_REGEX.exec(line);
+  const indent = lead?.[1] ?? "";
+  const marker = lead?.[2] ?? "";
+  const contentStart = indent.length + marker.length;
+  if (marker && TASK_REGEX.test(line.slice(contentStart))) return null;
+  const { masked, spans } = inertSpans(line);
+  const hit = findDelimiter(masked, contentStart, delimiters);
+  if (!hit) return null;
+  const rawFront = line.slice(contentStart, hit.start);
+  const backStart = hit.start + hit.delimiter.length;
+  const rawBack = line.slice(backStart);
+  const notes = [];
+  const tags = [];
+  const front = cleanSide(rawFront, masked.slice(contentStart, hit.start), spans, contentStart, notes, tags, false);
+  const back = cleanSide(rawBack, masked.slice(backStart), spans, backStart, notes, tags, true).replace(BR_REGEX2, "\n");
+  if (front === "" || back.trim() === "") return null;
+  return {
+    indent,
+    marker,
+    front,
+    back,
+    bidirectional: hit.twoWay,
+    notes: notes.join("\n\n"),
+    tags: Array.from(new Set(tags.map((t) => t.toLowerCase()))),
+    delimiter: hit.delimiter,
+    rawFront,
+    rawBack
+  };
+}
+function inlineScanLines(lines, options = {}) {
+  const scan2 = lines.map(() => true);
+  const fenced = fencedLines(lines);
+  if (options.frontmatter && lines[0]?.trim() === "---") {
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i].trim() === "---") {
+        for (let k = 0; k <= i; k++) scan2[k] = false;
+        break;
+      }
+    }
+  }
+  const text = lines.join("\n");
+  const starts = [0];
+  for (let i = 0; i < lines.length - 1; i++) starts.push(starts[i] + lines[i].length + 1);
+  const lineOf = (offset) => {
+    let low = 0;
+    let high = starts.length - 1;
+    while (low < high) {
+      const mid = low + high + 1 >> 1;
+      if (starts[mid] <= offset) low = mid;
+      else high = mid - 1;
+    }
+    return low;
+  };
+  const blockRanges = findComments(text);
+  const html = /<!--[\s\S]*?-->/g;
+  for (let m = html.exec(text); m !== null; m = html.exec(text)) {
+    if (!fenced[lineOf(m.index)]) blockRanges.push({ start: m.index, end: m.index + m[0].length });
+  }
+  for (const range of blockRanges) {
+    const first = lineOf(range.start);
+    const last = lineOf(Math.max(range.start, range.end - 1));
+    if (first === last) continue;
+    for (let k = first; k <= last; k++) scan2[k] = false;
+  }
+  let inMath = false;
+  for (let i = 0; i < lines.length; i++) {
+    if (fenced[i]) {
+      scan2[i] = false;
+      continue;
+    }
+    const trimmed = lines[i].trim();
+    if (inMath || trimmed.startsWith("$$")) {
+      scan2[i] = false;
+      const closesOnLine = trimmed.startsWith("$$") && trimmed.length > 4 && trimmed.endsWith("$$");
+      if (inMath ? trimmed.includes("$$") : !closesOnLine) inMath = !inMath;
+      continue;
+    }
+    if (HEADING_REGEX.test(trimmed) || trimmed.startsWith(">") || TABLE_ROW_REGEX.test(trimmed)) {
+      scan2[i] = false;
+      continue;
+    }
+    const lead = LEAD_REGEX.exec(lines[i]);
+    if (lead?.[2] && TASK_REGEX.test(lines[i].slice(lead[0].length))) scan2[i] = false;
+  }
+  return scan2;
+}
+
+// .core/src/utils/hash.ts
+function simpleHash(text) {
+  if (!text) {
+    return 0;
+  }
+  let hash = 0;
+  for (let i = 0; i < text.length; i++) {
+    const char = text.charCodeAt(i);
+    hash = (hash << 5) - hash + char;
+    hash = hash & hash;
+  }
+  return Math.abs(hash);
+}
+function generateFlashcardId(frontText, sourceNodeId) {
+  const suffix = sourceNodeId ? "::node:" + sourceNodeId : "";
+  return `card_${simpleHash(frontText + suffix).toString(36)}`;
+}
+function generateReverseFlashcardId(originalFrontText, sourceNodeId) {
+  const suffix = sourceNodeId ? "::node:" + sourceNodeId : "";
+  return `rcard_${simpleHash("reverse:" + originalFrontText + suffix).toString(36)}`;
+}
+function generateClozeFlashcardId(frontText, clozeText, clozeOrder, sourceNodeId) {
+  const suffix = sourceNodeId ? "::node:" + sourceNodeId : "";
+  return `ccard_${simpleHash("cloze:" + frontText + "::" + clozeOrder + "::" + clozeText + suffix).toString(36)}`;
+}
+function generateOcclusionV2FlashcardId(heading, imageName, maskId) {
+  return `ocard_${simpleHash("occ2:" + heading + "::" + imageName + "::" + maskId).toString(36)}`;
+}
+function generateSpatialFlashcardId(frontText, edgeId) {
+  return `scard_${simpleHash(frontText + "::edge:" + edgeId).toString(36)}`;
+}
+function generateSpatialClozeFlashcardId(frontText, edgeId, clozeText, clozeOrder) {
+  return `sccard_${simpleHash("spatial-cloze:" + frontText + "::edge:" + edgeId + "::" + clozeOrder + "::" + clozeText).toString(36)}`;
+}
+
+// .core/src/utils/deck-tags.ts
+function isUnderTag(tag, base) {
+  const t = tag.replace(/^#/, "");
+  const b = base.replace(/^#/, "").replace(/\/+$/, "");
+  if (b === "") return false;
+  return t === b || t.startsWith(`${b}/`);
+}
+
+// .core/src/utils/section-decks.ts
+var HEADING_REGEX2 = /^(#{1,6})\s+(.*)$/;
+var CODE_FENCE_REGEX = /^(`{3,}|~{3,})/;
+function frontmatterEnd(lines) {
+  if (lines[0]?.trim() !== "---") return -1;
+  for (let i = 1; i < lines.length; i++) if (lines[i].trim() === "---") return i;
+  return -1;
+}
+function noteHeadings(lines) {
+  const out = [];
+  let inCode = false;
+  for (let i = frontmatterEnd(lines) + 1; i < lines.length; i++) {
+    if (CODE_FENCE_REGEX.test(lines[i].trim())) {
+      inCode = !inCode;
+      continue;
+    }
+    if (inCode) continue;
+    const match = HEADING_REGEX2.exec(lines[i]);
+    if (match) out.push({ line: i, level: match[1].length });
   }
   return out;
+}
+function deckHeadings(lines, baseTag) {
+  const base = `#${baseTag.replace(/^#/, "").replace(/\/+$/, "")}`;
+  if (base === "#") return [];
+  const out = [];
+  for (const heading of noteHeadings(lines)) {
+    const text = stripAnchorTokens(HEADING_REGEX2.exec(lines[heading.line])?.[2] ?? "");
+    const deckTags = [];
+    const tagRegex = new RegExp(TAG_SOURCE, "gu");
+    for (let m = tagRegex.exec(text); m !== null; m = tagRegex.exec(text)) {
+      const tag = `#${m[1]}`;
+      if (isUnderTag(tag, base)) deckTags.push(tag);
+    }
+    if (deckTags.length > 0) out.push({ ...heading, deckTags });
+  }
+  return out;
+}
+function deckSectionRanges(lines, baseTag, options) {
+  const decks = deckHeadings(lines, baseTag);
+  if (decks.length === 0) return null;
+  const headings = noteHeadings(lines);
+  const titleMode = options.levels.includes(0);
+  const deepest = Math.max(...options.levels);
+  const inScope = lines.map(() => false);
+  const cardHeadingLines = /* @__PURE__ */ new Set();
+  for (const deck of decks) {
+    const asCard = !titleMode && (options.levels.includes(deck.level) || deck.level > deepest);
+    if (asCard) cardHeadingLines.add(deck.line);
+    let end = lines.length;
+    for (const next of headings) {
+      if (next.line <= deck.line) continue;
+      if (asCard ? !options.keepsBody?.(next.line) : next.level <= deck.level) {
+        end = next.line;
+        break;
+      }
+    }
+    for (let i = deck.line; i < end; i++) inScope[i] = true;
+  }
+  return {
+    inScope,
+    deckHeadingLines: new Set(decks.map((d) => d.line)),
+    cardHeadingLines,
+    deckTags: Array.from(new Set(decks.flatMap((d) => d.deckTags)))
+  };
+}
+
+// .core/src/utils/reverse-tag.ts
+function applyReverseTag(cards, reverseTag) {
+  if (!reverseTag) return cards;
+  for (const card of cards) {
+    if (!card.tags.includes(reverseTag)) continue;
+    card.bidirectional = true;
+    card.tags = card.tags.filter((tag) => tag !== reverseTag);
+  }
+  return cards;
 }
 
 // ../../node_modules/.pnpm/js-yaml@5.1.0/node_modules/js-yaml/dist/js-yaml.mjs
@@ -10445,6 +10867,18 @@ function dump(input, options = {}) {
 var OCCLUSION_V2_VERSION = 2;
 
 // .core/src/services/occlusion/OcclusionV2.ts
+function occlusionImageLinkpath(image) {
+  const trimmed = image.trim();
+  const wiki = /\[\[([^\]|#]+)/.exec(trimmed);
+  if (wiki) return wiki[1].trim();
+  const md = /\]\(([^)\s]+)/.exec(trimmed);
+  if (md) return md[1].trim();
+  return trimmed.replace(/^!/, "");
+}
+function occlusionImageName(image) {
+  const linkpath = occlusionImageLinkpath(image);
+  return (linkpath.split(/[\\/]/).pop() ?? linkpath).trim();
+}
 function serializeOcclusionBack(doc) {
   return JSON.stringify(doc);
 }
@@ -10665,20 +11099,19 @@ function classifySingleList(back) {
     options: built
   };
 }
-var COMMENT_REGEX = /%%([\s\S]*?)%%/g;
 var NOTE_MARKER = "\0";
 var FENCE_REGEX = /^(`{3,}|~{3,})/;
 var RULE_REGEX = /^(-{3,}|\*{3,}|_{3,})$/;
-var HEADING_REGEX = /^#{1,6}\s+(.*)$/;
+var HEADING_REGEX3 = /^#{1,6}\s+(.*)$/;
 function extractComments(back) {
   const notes = [];
   const loose = [];
-  const text = back.replace(COMMENT_REGEX, (match, inner, offset) => {
+  const text = replaceComments(back, ({ start, end, inner }) => {
     const body = inner.trim();
     if (isAnchorCommentBody(body)) return "";
-    const before = back.slice(back.lastIndexOf("\n", offset - 1) + 1, offset);
-    const afterEnd = back.indexOf("\n", offset + match.length);
-    const after = back.slice(offset + match.length, afterEnd === -1 ? back.length : afterEnd);
+    const before = back.slice(back.lastIndexOf("\n", start - 1) + 1, start);
+    const afterEnd = back.indexOf("\n", end);
+    const after = back.slice(end, afterEnd === -1 ? back.length : afterEnd);
     if (before.trim() === "" && after.trim() === "") {
       notes.push(body);
       return `${NOTE_MARKER}${notes.length - 1}`;
@@ -10728,7 +11161,7 @@ function readExerciseLines(text, notes) {
       continue;
     }
     inList = false;
-    const heading = line.match(HEADING_REGEX);
+    const heading = line.match(HEADING_REGEX3);
     out.push(heading ? { kind: "heading", text: heading[1].trim(), raw: line } : { kind: "content", raw: line });
   }
   return out;
@@ -10826,7 +11259,7 @@ function hasHeadingLine(back) {
   let inFence = false;
   for (const line of back.split("\n")) {
     if (FENCE_REGEX.test(line.trim())) inFence = !inFence;
-    else if (!inFence && HEADING_REGEX.test(line)) return true;
+    else if (!inFence && HEADING_REGEX3.test(line)) return true;
   }
   return false;
 }
@@ -10907,6 +11340,12 @@ function classifyHeadingExercise(back) {
 }
 
 // .core/src/services/FlashcardParser.ts
+function toParseOptions(levelOrOptions, fileTitle, clozeEnabled = false, examEnabled = false) {
+  if (levelOrOptions !== void 0 && typeof levelOrOptions === "object" && !Array.isArray(levelOrOptions)) {
+    return levelOrOptions;
+  }
+  return { headerLevels: levelOrOptions ?? 2, fileTitle, cloze: clozeEnabled, exam: examEnabled };
+}
 var FlashcardParser = class _FlashcardParser {
   static {
     // Pre-compiled regex patterns for better performance
@@ -10917,9 +11356,6 @@ var FlashcardParser = class _FlashcardParser {
   }
   static {
     this.TABLE_SEPARATOR_REGEX = /^\|[\s-]+\|[\s-]+\|(?:[\s-]+\|)?$/;
-  }
-  static {
-    this.CLOZE_REGEX = /==((?:(?!==).)+)==/g;
   }
   static {
     this.IMAGE_EMBED_REGEX = /^!\[\[[^\]]+\.(png|jpe?g|gif|svg|bmp|webp|avif|heic|heif|tiff?)(\|[^\]]*)?\]\]$|^!\[[^\]]*\]\([^)]+\.(png|jpe?g|gif|svg|bmp|webp|avif|heic|heif|tiff?)(\s+[^)]+)?\)$/i;
@@ -10935,10 +11371,7 @@ var FlashcardParser = class _FlashcardParser {
     this.CODE_FENCE_REGEX = /^(`{3,}|~{3,})/;
   }
   static {
-    // Obsidian tag syntax: Unicode letters/digits/_/-//, with at least one non-digit
-    // character (so "#09-foo" and "#Trigonométrie" are tags but a pure number
-    // "#123" is not).
-    this.HEADER_TAG_REGEX = /(?:^|\s)#([\p{L}\p{N}_/-]*[\p{L}_/-][\p{L}\p{N}_/-]*)/gu;
+    this.HEADER_TAG_REGEX = new RegExp(TAG_SOURCE, "gu");
   }
   /**
    * Extract Obsidian-style tags from header text and return cleaned text.
@@ -10956,20 +11389,22 @@ var FlashcardParser = class _FlashcardParser {
   }
   /**
    * Extract a header-paragraph card's notes from its body. Notes come from
-   * Obsidian comments (`%%…%%`, anywhere, multi-line) and/or content after a
+   * Obsidian comments (`%%…%%`, multi-line, outside code) and/or content after a
    * trailing thematic-break delimiter (`---` / `***` / `___` on its own line,
    * only when non-empty content follows it). Returns the cleaned back text plus
    * the combined notes (empty string when there are none).
    */
   static extractHeaderParagraphNotes(back) {
     const noteParts = [];
-    let body = back.replace(/%%([\s\S]*?)%%/g, (_m, inner) => {
+    let body = replaceComments(back, ({ inner }) => {
       const trimmed = inner.trim();
       if (trimmed && !isAnchorCommentBody(trimmed)) noteParts.push(trimmed);
       return "";
     });
     const lines = body.split("\n");
+    const inCode = fencedLines(lines);
     for (let i = lines.length - 1; i >= 0; i--) {
+      if (inCode[i]) continue;
       if (/^\s*(-{3,}|\*{3,}|_{3,})\s*$/.test(lines[i])) {
         const after = lines.slice(i + 1).join("\n").trim();
         if (after) {
@@ -11002,7 +11437,7 @@ var FlashcardParser = class _FlashcardParser {
    * is unambiguous so it does not depend on the cloze setting. Blocks are
    * always stripped so they can't become stray header-paragraph cards.
    */
-  static extractOcclusionV2Blocks(content, levelSet) {
+  static extractOcclusionV2Blocks(content, levelSet, cardHeadingLines = /* @__PURE__ */ new Set()) {
     const lines = content.split("\n");
     const cards = [];
     const cardLines = [];
@@ -11028,7 +11463,7 @@ var FlashcardParser = class _FlashcardParser {
         while (headerStack.length > 0 && headerStack[headerStack.length - 1].level >= level) {
           headerStack.pop();
         }
-        headerStack.push({ text: cleaned, level, tags });
+        headerStack.push({ text: cleaned, level, tags, line: i });
         continue;
       }
       if (_FlashcardParser.OCCLUSION_FENCE_OPEN_REGEX.test(trimmed)) {
@@ -11044,7 +11479,7 @@ var FlashcardParser = class _FlashcardParser {
         }
         if (end === -1) end = lines.length - 1;
         const top = headerStack[headerStack.length - 1];
-        const inConfiguredHeader = levelSet.has(0) || !!top && levelSet.has(top.level);
+        const inConfiguredHeader = levelSet.has(0) || !!top && (levelSet.has(top.level) || cardHeadingLines.has(top.line));
         if (inConfiguredHeader) {
           const breadcrumb = headerStack.map((h) => h.text).join(" > ");
           const tags = _FlashcardParser.collectStackTags(headerStack);
@@ -11088,41 +11523,101 @@ var FlashcardParser = class _FlashcardParser {
         tags: [...tags],
         clozeText: m.text,
         clozeOrder: m.order,
+        clozeKeyOrder: m.keyOrder,
         clozeLineIndex: m.indexInLine,
         ...tokenId ? { anchorKey: clozeBindingKey(tokenId, m.indexInLine) } : {},
         ...templateRow ? { templateRow } : {}
       };
     });
   }
-  /**
-   * Parse flashcards from content string (optimized single-pass parsing)
-   * @param content - Markdown content to parse
-   * @param headerLevel - Target header level(s) for header-paragraph flashcards
-   *   (1-6, default: 2), or 0 for title mode. Accepts a single level or a set of levels.
-   * @param fileTitle - File title used as card front when in title mode (level 0)
-   * @param clozeEnabled - When true, ==highlighted== text generates cloze cards
-   * @param examEnabled - When true, a task list under a heading generates a
-   *   multiple-choice card
-   * @returns Array of parsed flashcards
-   */
-  static parseFlashcardsFromContent(content, headerLevel = 2, fileTitle, clozeEnabled = false, examEnabled = false) {
-    return _FlashcardParser.parseWithLines(content, headerLevel, fileTitle, clozeEnabled, examEnabled).cards;
+  static parseFlashcardsFromContent(content, levelOrOptions, fileTitle, clozeEnabled = false, examEnabled = false) {
+    return _FlashcardParser.parseNote(
+      content,
+      toParseOptions(levelOrOptions, fileTitle, clozeEnabled, examEnabled)
+    ).cards;
   }
-  /** The same cards, sorted by the line each starts on; occlusion blocks sit where they are in the note. */
-  static parseInNoteOrder(content, headerLevel = 2, fileTitle, clozeEnabled = false, examEnabled = false) {
-    const { cards, lines } = _FlashcardParser.parseWithLines(content, headerLevel, fileTitle, clozeEnabled, examEnabled);
+  static parseInNoteOrder(content, levelOrOptions, fileTitle, clozeEnabled = false, examEnabled = false) {
+    const { cards, lines } = _FlashcardParser.parseNote(
+      content,
+      toParseOptions(levelOrOptions, fileTitle, clozeEnabled, examEnabled)
+    );
     return cards.map((card, index) => ({ card, line: lines[index], index })).sort((a, b) => a.line - b.line || a.index - b.index).map(({ card }) => card);
   }
-  /** Cards in parse order (occlusion blocks first), each with the note line it starts on. */
-  static parseWithLines(content, headerLevel, fileTitle, clozeEnabled, examEnabled) {
+  static parseWithLines(content, levelOrOptions, fileTitle, clozeEnabled = false, examEnabled = false) {
+    return _FlashcardParser.parseNote(content, toParseOptions(levelOrOptions, fileTitle, clozeEnabled, examEnabled));
+  }
+  /** The sections that give inline cards under `options`, each with its cards and their lines. */
+  static inlineSections(content, options) {
+    const stats = [];
+    _FlashcardParser.parseNote(content, options, stats);
+    return stats;
+  }
+  /** The deck headings' scope for `options`, or null when the note isn't limited to sections. */
+  static deckScope(content, options) {
+    if (!options.baseTag) return null;
+    const lines = content.split("\n");
+    const levels = Array.isArray(options.headerLevels) ? options.headerLevels : [options.headerLevels];
+    const keeps = options.exam ? _FlashcardParser.exerciseSubHeadings(lines, new Set(levels)) : /* @__PURE__ */ new Set();
+    return deckSectionRanges(lines, options.baseTag, { levels, keepsBody: (line) => keeps.has(line) });
+  }
+  /**
+   * The note as a deck sees it: lines outside its deck sections blanked (line numbers kept).
+   * Headings stay so breadcrumbs keep their ancestors; title mode blanks them too.
+   */
+  static scopedContent(content, options) {
+    const scope = _FlashcardParser.deckScope(content, options);
+    if (!scope) return content;
+    const levels = Array.isArray(options.headerLevels) ? options.headerLevels : [options.headerLevels];
+    return _FlashcardParser.applyScope(content, scope, !levels.includes(0));
+  }
+  static applyScope(content, scope, keepHeadings) {
+    const lines = content.split("\n");
+    const headingLines = keepHeadings ? new Set(noteHeadings(lines).map((h) => h.line)) : /* @__PURE__ */ new Set();
+    let frontmatterEnd2 = -1;
+    if (lines[0]?.trim() === "---") {
+      for (let i = 1; i < lines.length; i++) {
+        if (lines[i].trim() === "---") {
+          frontmatterEnd2 = i;
+          break;
+        }
+      }
+    }
+    return lines.map((line, i) => scope.inScope[i] || i <= frontmatterEnd2 || headingLines.has(i) ? line : "").join("\n");
+  }
+  static parseNote(content, options, stats) {
+    const parsed = _FlashcardParser.readNote(content, options, stats);
+    applyReverseTag(parsed.cards, options.reverseTag);
+    return parsed;
+  }
+  static readNote(content, options, stats) {
     const levelSet = new Set(
-      Array.isArray(headerLevel) ? headerLevel : [headerLevel]
+      Array.isArray(options.headerLevels) ? options.headerLevels : [options.headerLevels]
     );
-    const occlusion = _FlashcardParser.extractOcclusionV2Blocks(content, levelSet);
+    const fileTitle = options.fileTitle;
+    const clozeEnabled = options.cloze === true;
+    const examEnabled = options.exam === true;
+    const inline = options.inline;
+    const scope = _FlashcardParser.deckScope(content, options);
+    if (scope) content = _FlashcardParser.applyScope(content, scope, true);
+    const cardHeadingLines = scope?.cardHeadingLines ?? /* @__PURE__ */ new Set();
+    const deckHeadingLines = scope?.deckHeadingLines ?? /* @__PURE__ */ new Set();
+    const isCardHeading = (level, line) => levelSet.has(level) || cardHeadingLines.has(line);
+    const occlusion = _FlashcardParser.extractOcclusionV2Blocks(content, levelSet, cardHeadingLines);
     content = occlusion.maskedContent;
     const occlusionCards = occlusion.cards;
     if (levelSet.has(0)) {
+      if (inline) {
+        const found = _FlashcardParser.wholeTextInlineCards(content, inline, clozeEnabled, true);
+        if (found.cards.length > 0) {
+          stats?.push({ headingLine: 0, lines: found.lines, cards: found.cards });
+          return {
+            cards: [...occlusionCards, ...found.cards],
+            lines: [...occlusion.cardLines, ...found.lines]
+          };
+        }
+      }
       if (!fileTitle) return { cards: occlusionCards, lines: occlusion.cardLines };
+      if (scope) content = _FlashcardParser.applyScope(content, scope, false);
       const view = _FlashcardParser.titleBodyView(content);
       const back = view.back;
       const titleId = _FlashcardParser.extractDecksId(content);
@@ -11142,8 +11637,8 @@ var FlashcardParser = class _FlashcardParser {
         for (const card of cards) {
           if (card.type !== "cloze") {
             if (headerKey) card.anchorKey = headerKey;
-          } else if (!card.anchorKey && titleId && card.clozeOrder !== void 0) {
-            card.anchorKey = titleClozeBindingKey(titleId, card.clozeOrder);
+          } else if (!card.anchorKey && titleId && card.clozeKeyOrder !== void 0) {
+            card.anchorKey = titleClozeBindingKey(titleId, card.clozeKeyOrder);
           }
         }
         return { cards: [...occlusionCards, ...cards], lines: [...occlusion.cardLines, ...cards.map(() => 0)] };
@@ -11176,12 +11671,50 @@ var FlashcardParser = class _FlashcardParser {
     let currentHeader = null;
     let currentHeaderLine = 0;
     let currentContent = [];
+    let currentContentLines = [];
     let inFrontmatter = false;
     let skipNextParagraph = false;
     let inCodeBlock = false;
     let sectionIsTableOnly = false;
     const headerStack = [];
     const subQuestionLines = examEnabled ? _FlashcardParser.exerciseSubHeadings(lines, levelSet) : /* @__PURE__ */ new Set();
+    const pushContent = (line, index) => {
+      currentContent.push(line);
+      currentContentLines.push(index);
+    };
+    const finalize = () => {
+      const breadcrumb = headerStack.slice(0, -1).map((h) => h.text).join(" > ");
+      const stackTags = _FlashcardParser.collectStackTags(headerStack);
+      const isCard = !!currentHeader && isCardHeading(currentHeader.level, currentHeaderLine);
+      if (currentHeader && isCard && inline) {
+        const crumb = headerStack.map((h) => h.text).join(" > ");
+        const found = _FlashcardParser.sectionInlineCards(
+          currentContent,
+          currentContentLines,
+          inline,
+          clozeEnabled,
+          crumb,
+          stackTags
+        );
+        if (found.cards.length > 0) {
+          flashcards.push(...found.cards);
+          cardLines.push(...found.lines);
+          stats?.push({ headingLine: currentHeaderLine, lines: found.lines, cards: found.cards });
+          return;
+        }
+      }
+      _FlashcardParser.finalizeCurrentHeader(
+        currentHeader,
+        currentContent,
+        flashcards,
+        isCard,
+        breadcrumb,
+        stackTags,
+        clozeEnabled,
+        examEnabled
+      );
+      placeNewCardsAt(currentHeaderLine);
+    };
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       const trimmedLine = line.trim();
@@ -11197,18 +11730,18 @@ var FlashcardParser = class _FlashcardParser {
       }
       if (_FlashcardParser.CODE_FENCE_REGEX.test(trimmedLine)) {
         inCodeBlock = !inCodeBlock;
-        if (currentHeader) currentContent.push(line);
+        if (currentHeader) pushContent(line, i);
         continue;
       }
       if (inCodeBlock) {
         if (currentHeader) {
           if (trimmedLine === "" && currentContent.length === 0) continue;
-          currentContent.push(line);
+          pushContent(line, i);
         }
         continue;
       }
       if (_FlashcardParser.TABLE_ROW_REGEX.test(trimmedLine)) {
-        if (currentHeader && levelSet.has(currentHeader.level) && sectionIsTableOnly) {
+        if (currentHeader && isCardHeading(currentHeader.level, currentHeaderLine) && sectionIsTableOnly) {
           if (!inTable) {
             inTable = true;
             tableRowCount = 0;
@@ -11239,7 +11772,7 @@ var FlashcardParser = class _FlashcardParser {
             const breadcrumb = headerStack.map((h) => h.text).join(" > ");
             const rowNotes = cells.length >= 3 ? cells[2] || "" : "";
             const rowTags = _FlashcardParser.collectStackTags(headerStack);
-            const frontIsCloze = clozeEnabled && new RegExp(_FlashcardParser.CLOZE_REGEX.source).test(cells[0]);
+            const frontIsCloze = clozeEnabled && hasClozeDeletion(cells[0]);
             const templateRow = {
               headers: currentTableHeaders,
               cells
@@ -11286,7 +11819,7 @@ var FlashcardParser = class _FlashcardParser {
             }
             if (rowTokenId) {
               for (const rowCard of rowCards) {
-                rowCard.anchorKey = rowCard.type === "cloze" && rowCard.clozeOrder !== void 0 ? tableBindingKey(rowTokenId, rowCard.clozeOrder) : tableBindingKey(rowTokenId);
+                rowCard.anchorKey = rowCard.type === "cloze" && rowCard.clozeKeyOrder !== void 0 ? tableBindingKey(rowTokenId, rowCard.clozeKeyOrder) : tableBindingKey(rowTokenId);
               }
             }
             flashcards.push(...rowCards);
@@ -11301,7 +11834,7 @@ var FlashcardParser = class _FlashcardParser {
             if (trimmedLine === "" && currentContent.length === 0) {
               continue;
             }
-            currentContent.push(line);
+            pushContent(line, i);
           }
         }
       } else {
@@ -11316,23 +11849,12 @@ var FlashcardParser = class _FlashcardParser {
             line.replace(/^#{1,6}\s+/, "")
           );
           const { cleaned: headerText, tags: headerTags } = _FlashcardParser.extractAndStripTags(rawHeaderText);
-          if (line.match(/^#\s+/) && line.toLowerCase().includes("flashcard")) {
+          if (line.match(/^#\s+/) && line.toLowerCase().includes("flashcard") && !deckHeadingLines.has(i)) {
             skipNextParagraph = true;
-            const breadcrumb2 = headerStack.slice(0, -1).map((h) => h.text).join(" > ");
-            const stackTags2 = _FlashcardParser.collectStackTags(headerStack);
-            _FlashcardParser.finalizeCurrentHeader(
-              currentHeader,
-              currentContent,
-              flashcards,
-              levelSet,
-              breadcrumb2,
-              stackTags2,
-              clozeEnabled,
-              examEnabled
-            );
-            placeNewCardsAt(currentHeaderLine);
+            finalize();
             currentHeader = null;
             currentContent = [];
+            currentContentLines = [];
             sectionIsTableOnly = false;
             while (headerStack.length > 0 && headerStack[headerStack.length - 1].level >= currentHeaderLevel) {
               headerStack.pop();
@@ -11340,19 +11862,7 @@ var FlashcardParser = class _FlashcardParser {
             headerStack.push({ text: headerText, level: currentHeaderLevel, tags: headerTags });
             continue;
           }
-          const breadcrumb = headerStack.slice(0, -1).map((h) => h.text).join(" > ");
-          const stackTags = _FlashcardParser.collectStackTags(headerStack);
-          _FlashcardParser.finalizeCurrentHeader(
-            currentHeader,
-            currentContent,
-            flashcards,
-            levelSet,
-            breadcrumb,
-            stackTags,
-            clozeEnabled,
-            examEnabled
-          );
-          placeNewCardsAt(currentHeaderLine);
+          finalize();
           while (headerStack.length > 0 && headerStack[headerStack.length - 1].level >= currentHeaderLevel) {
             headerStack.pop();
           }
@@ -11364,7 +11874,8 @@ var FlashcardParser = class _FlashcardParser {
           };
           currentHeaderLine = i;
           currentContent = [];
-          sectionIsTableOnly = _FlashcardParser.isSectionTableOnly(lines, i + 1, subQuestionLines);
+          currentContentLines = [];
+          sectionIsTableOnly = _FlashcardParser.isSectionTableOnly(lines, i + 1, subQuestionLines, inline);
           skipNextParagraph = false;
         } else if (skipNextParagraph) {
           if (trimmedLine === "") {
@@ -11374,24 +11885,93 @@ var FlashcardParser = class _FlashcardParser {
           if (trimmedLine === "" && currentContent.length === 0) {
             continue;
           }
-          currentContent.push(line);
+          pushContent(line, i);
         }
       }
     }
-    const finalBreadcrumb = headerStack.slice(0, -1).map((h) => h.text).join(" > ");
-    const finalStackTags = _FlashcardParser.collectStackTags(headerStack);
-    _FlashcardParser.finalizeCurrentHeader(
-      currentHeader,
-      currentContent,
-      flashcards,
-      levelSet,
-      finalBreadcrumb,
-      finalStackTags,
-      clozeEnabled,
-      examEnabled
-    );
-    placeNewCardsAt(currentHeaderLine);
+    finalize();
     return { cards: flashcards, lines: cardLines };
+  }
+  /** Cards from one inline line; ids derive as for table rows, and a `t` token binds them. */
+  static inlineLineCards(split, tokenId, clozeEnabled, breadcrumb, stackTags) {
+    const tags = Array.from(/* @__PURE__ */ new Set([...stackTags, ...split.tags]));
+    let cards;
+    if (clozeEnabled && hasClozeDeletion(split.front)) {
+      cards = _FlashcardParser.expandClozes(split.front, "", split.notes, "table", breadcrumb, tags, split.front);
+    } else if (clozeEnabled) {
+      cards = _FlashcardParser.expandClozes(split.front, split.back, split.notes, "table", breadcrumb, tags, split.back);
+    } else {
+      cards = [{ front: split.front, back: split.back, notes: split.notes, type: "table", breadcrumb, tags }];
+    }
+    for (const card of cards) {
+      card.inline = true;
+      if (split.bidirectional && card.type !== "cloze") card.bidirectional = true;
+      if (tokenId) {
+        card.anchorKey = card.type === "cloze" && card.clozeKeyOrder !== void 0 ? tableBindingKey(tokenId, card.clozeKeyOrder) : tableBindingKey(tokenId);
+      }
+    }
+    return cards;
+  }
+  /** The first `t` token on a line, which names the line's cards. */
+  static lineTokenId(line) {
+    return extractAnchorTokens(line).tokens.find((t) => t.role === "t")?.id;
+  }
+  /** Inline cards in one section's body lines, each with its note line. */
+  static sectionInlineCards(body, bodyLines, inline, clozeEnabled, breadcrumb, stackTags) {
+    const cards = [];
+    const lines = [];
+    const scan2 = inlineScanLines(body);
+    for (let k = 0; k < body.length; k++) {
+      if (!scan2[k]) continue;
+      const split = splitInlineCard(body[k], inline);
+      if (!split) continue;
+      const found = _FlashcardParser.inlineLineCards(
+        split,
+        _FlashcardParser.lineTokenId(body[k]),
+        clozeEnabled,
+        breadcrumb,
+        stackTags
+      );
+      cards.push(...found);
+      lines.push(...found.map(() => bodyLines[k]));
+    }
+    return { cards, lines };
+  }
+  /**
+   * Inline cards anywhere in a text that is one section (a title-mode note, a canvas
+   * node); each card's breadcrumb is the headings above it.
+   */
+  static wholeTextInlineCards(text, inline, clozeEnabled, hasFrontmatter) {
+    const all = text.split("\n");
+    const scan2 = inlineScanLines(all, { frontmatter: hasFrontmatter });
+    const headings = new Map(noteHeadings(all).map((h) => [h.line, h.level]));
+    const stack = [];
+    const cards = [];
+    const lines = [];
+    for (let i = 0; i < all.length; i++) {
+      const level = headings.get(i);
+      if (level !== void 0) {
+        const { cleaned, tags } = _FlashcardParser.extractAndStripTags(
+          stripAnchorTokens(all[i].replace(/^#{1,6}\s+/, ""))
+        );
+        while (stack.length > 0 && stack[stack.length - 1].level >= level) stack.pop();
+        stack.push({ text: cleaned, level, tags });
+        continue;
+      }
+      if (!scan2[i]) continue;
+      const split = splitInlineCard(all[i], inline);
+      if (!split) continue;
+      const found = _FlashcardParser.inlineLineCards(
+        split,
+        _FlashcardParser.lineTokenId(all[i]),
+        clozeEnabled,
+        stack.map((h) => h.text).join(" > "),
+        _FlashcardParser.collectStackTags(stack)
+      );
+      cards.push(...found);
+      lines.push(...found.map(() => i));
+    }
+    return { cards, lines };
   }
   /**
    * A title-mode note as the parser reads it: the back, plus the id-carrying tokens
@@ -11539,7 +12119,7 @@ var FlashcardParser = class _FlashcardParser {
    * thematic-break lines (`---`/`***`/`___`) are ignored; a fenced code block
    * counts as prose (so a fenced table never becomes row-cards).
    */
-  static isSectionTableOnly(lines, startIndex, subQuestionLines = /* @__PURE__ */ new Set()) {
+  static isSectionTableOnly(lines, startIndex, subQuestionLines = /* @__PURE__ */ new Set(), inline) {
     let sawTable = false;
     let sawProse = false;
     let inCodeBlock = false;
@@ -11563,14 +12143,15 @@ var FlashcardParser = class _FlashcardParser {
       if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) continue;
       if (_FlashcardParser.TABLE_ROW_REGEX.test(trimmed)) {
         sawTable = true;
+      } else if (inline && splitInlineCard(lines[i], inline)) {
       } else {
         sawProse = true;
       }
     }
     return sawTable && !sawProse;
   }
-  static finalizeCurrentHeader(currentHeader, currentContent, flashcards, targetLevels, breadcrumb, stackTags, clozeEnabled = false, examEnabled = false) {
-    if (currentHeader && currentContent.length > 0 && targetLevels.has(currentHeader.level)) {
+  static finalizeCurrentHeader(currentHeader, currentContent, flashcards, isCard, breadcrumb, stackTags, clozeEnabled = false, examEnabled = false) {
+    if (currentHeader && currentContent.length > 0 && isCard) {
       const { lines: cleanContent, anchors } = extractLineAnchors(currentContent);
       const hasRealContent = cleanContent.some((line) => {
         const t = line.trim();
@@ -11698,6 +12279,1391 @@ var FlashcardParser = class _FlashcardParser {
   }
 };
 
+// .core/src/algorithm/fsrs-weights.ts
+var FSRS_WEIGHTS_STANDARD = [
+  0.212,
+  1.2931,
+  2.3065,
+  8.2956,
+  // w[0-3]:  initial stability per rating (Again/Hard/Good/Easy)
+  6.4133,
+  0.8334,
+  3.0194,
+  1e-3,
+  // w[4-7]:  difficulty params + mean reversion strength
+  1.8722,
+  0.1666,
+  0.796,
+  1.4835,
+  // w[8-11]: recall stability scaling
+  0.0614,
+  0.2629,
+  1.6483,
+  0.6014,
+  // w[12-15]: lapse stability + hard modifier
+  1.8729,
+  // w[16]:   easy modifier (recall stability)
+  0.5425,
+  0.0912,
+  0.0658,
+  // w[17-19]: short-term scheduling
+  0.1542
+  // w[20]:   forgetting curve decay (trainable)
+];
+var DEFAULT_FSRS_WEIGHTS = FSRS_WEIGHTS_STANDARD;
+var DEFAULT_FSRS_PARAMETERS = {
+  w: DEFAULT_FSRS_WEIGHTS,
+  requestRetention: 0.9,
+  maximumInterval: 36500,
+  minMinutes: 1
+};
+var FSRS6_WEIGHTS_VERSION = "fsrs-6";
+var SUPPORTED_WEIGHTS_VERSIONS = [FSRS6_WEIGHTS_VERSION];
+var HIDDEN_LIVE_SET = "1970-01-01T00:00:00.000Z";
+
+// .core/src/database/types.ts
+var DEFAULT_EXAM_SETTINGS = {
+  questionCount: 0,
+  timeLimitMinutes: 0,
+  passScorePct: 60,
+  shuffleQuestions: true,
+  shuffleOptions: true,
+  feedbackTiming: "end",
+  selectionMode: "random",
+  typedGrading: "tolerant",
+  optionLabels: "letters"
+};
+var REVIEW_PROFILE_ID = "profile_sr_review";
+var REVIEW_PROFILE_NAME = "Review notes";
+var EXAMS_PROFILE_ID = "profile_exams";
+var EXAMS_PROFILE_NAME = "Exams";
+var PRESET_HEADING_LEVELS = [1, 2, 3, 4, 5, 6];
+function headingProfileId(level) {
+  return `profile_heading_${level}`;
+}
+function headingProfileName(level) {
+  return `Heading ${level}`;
+}
+var DEFAULT_DECK_PROFILE = {
+  name: "DEFAULT",
+  hasNewCardsLimitEnabled: false,
+  newCardsPerDay: 20,
+  hasReviewCardsLimitEnabled: false,
+  reviewCardsPerDay: 100,
+  headerLevel: 2,
+  extraHeaderLevels: [],
+  reviewOrder: "due-date",
+  newCardOrder: "created",
+  learningSteps: "1m",
+  relearningSteps: "10m",
+  fsrs: {
+    requestRetention: DEFAULT_FSRS_PARAMETERS.requestRetention,
+    profile: "STANDARD"
+  },
+  clozeEnabled: true,
+  clozeShowContext: "hidden",
+  clozeGroupByLine: false,
+  inlineCardsEnabled: false,
+  groupDailyLimits: false,
+  buryRelatedCards: false,
+  examEnabled: false,
+  examSettings: DEFAULT_EXAM_SETTINGS,
+  isDefault: true
+};
+var MATURE_STABILITY_DAYS = 21;
+var MATURITY_LEVEL_DAYS = { young: 1, mature: MATURE_STABILITY_DAYS, strong: 90, mastered: 365 };
+var MASTERY_FULL_DAYS = MATURITY_LEVEL_DAYS.mastered;
+
+// .core/src/database/schema-version.ts
+var CURRENT_SCHEMA_VERSION = 42;
+
+// .core/src/database/schemas.ts
+var presetProfileRow = (id, name, headerLevel, clozeEnabled, opts) => `
+  INSERT OR IGNORE INTO deckprofiles (
+    id, name,
+    has_new_cards_limit_enabled, new_cards_per_day,
+    has_review_cards_limit_enabled, review_cards_per_day,
+    header_level, review_order,
+    learning_steps, relearning_steps,
+    fsrs_request_retention, fsrs_profile,
+    cloze_enabled, cloze_show_context,
+    exam_enabled,
+    is_default, created, modified
+  ) VALUES (
+    '${id}', '${name}',
+    ${opts?.hasNewCardsLimitEnabled ?? 0}, ${opts?.newCardsPerDay ?? 20}, 0, 100,
+    ${headerLevel}, 'due-date',
+    '1m', '10m',
+    0.9, 'STANDARD',
+    ${clozeEnabled}, 'hidden',
+    ${opts?.examEnabled ?? 0},
+    0, datetime('now'), datetime('now')
+  );`;
+var SEED_PRESET_PROFILES_SQL = [
+  ...PRESET_HEADING_LEVELS.map(
+    (level) => presetProfileRow(headingProfileId(level), headingProfileName(level), level, 1)
+  ),
+  presetProfileRow(REVIEW_PROFILE_ID, REVIEW_PROFILE_NAME, 0, 0),
+  presetProfileRow(EXAMS_PROFILE_ID, EXAMS_PROFILE_NAME, 2, 1, {
+    examEnabled: 1,
+    hasNewCardsLimitEnabled: 1,
+    newCardsPerDay: 0
+  })
+].join("\n");
+var DECK_ARCHIVES_SQL = `
+  CREATE TABLE IF NOT EXISTS deck_archives (
+    deck_id TEXT PRIMARY KEY,
+    archived_at TEXT,
+    modified TEXT NOT NULL
+  );
+`;
+var STUDY_GOALS_SQL = `
+  CREATE TABLE IF NOT EXISTS study_goals (
+    scope TEXT PRIMARY KEY,
+    target_date TEXT,
+    study_days TEXT NOT NULL DEFAULT '',
+    minutes INTEGER,
+    cards INTEGER,
+    modified TEXT NOT NULL
+  );
+`;
+var CARD_TAGS_SQL = `
+  CREATE TABLE IF NOT EXISTS card_tags (
+    flashcard_id TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    present INTEGER NOT NULL,
+    modified TEXT NOT NULL,
+    PRIMARY KEY (flashcard_id, tag)
+  );
+`;
+var DIRECTORY_TABLES_SQL = `
+  CREATE TABLE IF NOT EXISTS directory_decks (
+    id TEXT PRIMARY KEY,
+    publisher TEXT NOT NULL DEFAULT '',
+    slug TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    manifest TEXT NOT NULL,
+    archive_sha256 TEXT NOT NULL,
+    file_tags TEXT,
+    imported_at TEXT NOT NULL,
+    modified TEXT NOT NULL,
+    removed_at TEXT
+  );
+
+  CREATE TABLE IF NOT EXISTS directory_cards (
+    id TEXT PRIMARY KEY,
+    directory_deck_id TEXT NOT NULL,
+    deck_key TEXT NOT NULL DEFAULT '',
+    position INTEGER NOT NULL,
+    type TEXT NOT NULL,
+    front TEXT NOT NULL,
+    back TEXT NOT NULL,
+    notes TEXT NOT NULL DEFAULT '',
+    breadcrumb TEXT NOT NULL DEFAULT '',
+    cloze_text TEXT,
+    cloze_order INTEGER,
+    hint TEXT NOT NULL DEFAULT '',
+    tags TEXT NOT NULL DEFAULT '',
+    template_row TEXT,
+    content_hash TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_directory_cards_deck ON directory_cards(directory_deck_id, position);
+
+  -- A learner's own study settings on a package's profile, only those that differ from the package.
+  CREATE TABLE IF NOT EXISTS directory_profile_settings (
+    profile_id TEXT PRIMARY KEY,
+    settings TEXT NOT NULL DEFAULT '{}',
+    modified TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS directory_templates (
+    id TEXT PRIMARY KEY,
+    directory_deck_id TEXT NOT NULL,
+    tags TEXT NOT NULL DEFAULT '[]',
+    front_template TEXT NOT NULL DEFAULT '',
+    front_type TEXT NOT NULL DEFAULT 'md',
+    back_template TEXT NOT NULL DEFAULT '',
+    back_type TEXT NOT NULL DEFAULT 'md',
+    notes_template TEXT,
+    notes_type TEXT,
+    created TEXT NOT NULL,
+    modified TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_directory_templates_deck ON directory_templates(directory_deck_id);
+`;
+var CREATE_TABLES_SQL = `
+  PRAGMA foreign_keys = OFF;
+  BEGIN;
+
+  -- Deck profiles table
+  CREATE TABLE IF NOT EXISTS deckprofiles (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    has_new_cards_limit_enabled INTEGER NOT NULL DEFAULT 0,
+    new_cards_per_day INTEGER NOT NULL DEFAULT 20,
+    has_review_cards_limit_enabled INTEGER NOT NULL DEFAULT 0,
+    review_cards_per_day INTEGER NOT NULL DEFAULT 100,
+    header_level INTEGER NOT NULL DEFAULT 2,
+    extra_header_levels TEXT NOT NULL DEFAULT '[]',
+    review_order TEXT NOT NULL DEFAULT 'due-date' CHECK (review_order IN ('due-date', 'random')),
+    learning_steps TEXT NOT NULL DEFAULT '1m',
+    relearning_steps TEXT NOT NULL DEFAULT '10m',
+    fsrs_request_retention REAL NOT NULL DEFAULT 0.9,
+    fsrs_profile TEXT NOT NULL DEFAULT 'STANDARD' CHECK (fsrs_profile IN ('INTENSIVE', 'STANDARD', 'TRAINED')),
+    cloze_enabled INTEGER NOT NULL DEFAULT 1,
+    cloze_show_context TEXT NOT NULL DEFAULT 'hidden' CHECK (cloze_show_context IN ('open', 'hidden')),
+    exam_enabled INTEGER NOT NULL DEFAULT 0,
+    exam_settings TEXT NOT NULL DEFAULT '{}',
+    tts_voice TEXT,
+    tts_rate REAL,
+    tts_lang TEXT,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    created TEXT NOT NULL,
+    modified TEXT NOT NULL,
+    deleted_at TEXT,
+    new_card_order TEXT NOT NULL DEFAULT 'created',
+    cloze_group_by_line INTEGER NOT NULL DEFAULT 0,
+    inline_cards INTEGER NOT NULL DEFAULT 0,
+    group_daily_limits INTEGER NOT NULL DEFAULT 0,
+    bury_related_cards INTEGER NOT NULL DEFAULT 0
+  );
+
+  -- Profile tag mappings table
+  CREATE TABLE IF NOT EXISTS profile_tag_mappings (
+    id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    created TEXT NOT NULL,
+    deleted_at TEXT,
+    UNIQUE(tag)
+  );
+
+  -- Decks table
+  CREATE TABLE IF NOT EXISTS decks (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    filepath TEXT NOT NULL UNIQUE,
+    tag TEXT NOT NULL,
+    last_reviewed TEXT,
+    profile_id TEXT NOT NULL,
+    created TEXT NOT NULL,
+    modified TEXT NOT NULL,
+    -- LOCAL-ONLY: mtime of the source markdown file when this deck was last
+    -- parsed. Per-device (each device sees its own wall-clock mtime when
+    -- iCloud delivers a file). Excluded from mergeRemoteIntoMain.
+    last_synced_mtime INTEGER NOT NULL DEFAULT 0,
+    -- JSON array of the deck file's frontmatter tags, used for file-level
+    -- (Tier 2) template binding. Nullable; absent means no tags.
+    file_tags TEXT
+  );
+
+  -- Card template cache. Templates are authored as markdown files in the
+  -- configured template folder and synced here for tag-driven render-time
+  -- binding. Rebuilt from the folder, so it is dropped & recreated on migrate.
+  CREATE TABLE IF NOT EXISTS deck_templates (
+    id TEXT PRIMARY KEY,
+    source_file TEXT NOT NULL,
+    tags TEXT NOT NULL DEFAULT '[]',
+    front_template TEXT NOT NULL DEFAULT '',
+    front_type TEXT NOT NULL DEFAULT 'md',
+    back_template TEXT NOT NULL DEFAULT '',
+    back_type TEXT NOT NULL DEFAULT 'md',
+    notes_template TEXT,
+    notes_type TEXT,
+    created TEXT NOT NULL,
+    modified TEXT NOT NULL
+  );
+
+  -- Flashcards table
+  CREATE TABLE IF NOT EXISTS flashcards (
+    id TEXT PRIMARY KEY,
+    deck_id TEXT NOT NULL,
+    front TEXT NOT NULL,
+    back TEXT NOT NULL,
+    type TEXT NOT NULL CHECK (type IN ('header-paragraph', 'table', 'cloze', 'image-occlusion', 'image-occlusion-v2', 'spatial', 'multiple-choice')),
+    source_file TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    breadcrumb TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    cloze_text TEXT,
+    cloze_order INTEGER,
+    source_node_id TEXT,
+    edge_id TEXT,
+    hint TEXT NOT NULL DEFAULT '',
+
+    state TEXT NOT NULL CHECK (state IN ('new', 'review')),
+    due_date TEXT NOT NULL,
+    interval REAL NOT NULL,
+    repetitions INTEGER NOT NULL DEFAULT 0,
+    difficulty REAL NOT NULL DEFAULT 5.0,
+    stability REAL NOT NULL DEFAULT 0,
+    lapses INTEGER NOT NULL DEFAULT 0,
+    last_reviewed TEXT,
+    created TEXT NOT NULL,
+    modified TEXT NOT NULL,
+    tags TEXT NOT NULL DEFAULT '',
+    suspended_at TEXT,
+    buried_until TEXT,
+    -- JSON { headers, cells, rowTags } captured for table rows, enabling
+    -- render-time template merge ({{ColumnName}}/{{1..N}}) + tag binding.
+    template_row TEXT,
+    -- Anchor binding key currently present in the source file (locator; the
+    -- durable record lives in anchor_bindings).
+    anchor TEXT,
+    -- Where the card sits in its note (or package), set on every sync.
+    note_position INTEGER,
+    FOREIGN KEY (deck_id) REFERENCES decks(id) ON DELETE CASCADE
+  );
+
+  -- Review sessions table
+  CREATE TABLE IF NOT EXISTS review_sessions (
+    id TEXT PRIMARY KEY,
+    deck_id TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    goal_total INTEGER NOT NULL,
+    done_unique INTEGER NOT NULL DEFAULT 0
+  );
+
+  -- Review logs table
+  CREATE TABLE IF NOT EXISTS review_logs (
+    id TEXT PRIMARY KEY,
+    flashcard_id TEXT NOT NULL,
+    session_id TEXT,
+    last_reviewed_at TEXT NOT NULL,
+    shown_at TEXT,
+    reviewed_at TEXT NOT NULL,
+    rating INTEGER NOT NULL CHECK (rating IN (1, 2, 3, 4)),
+    rating_label TEXT NOT NULL CHECK (rating_label IN ('again', 'hard', 'good', 'easy')),
+    time_elapsed_ms INTEGER,
+    old_state TEXT NOT NULL CHECK (old_state IN ('new', 'review')),
+    old_repetitions INTEGER NOT NULL DEFAULT 0,
+    old_lapses INTEGER NOT NULL DEFAULT 0,
+    old_stability REAL NOT NULL DEFAULT 0,
+    old_difficulty REAL NOT NULL DEFAULT 5.0,
+    new_state TEXT NOT NULL CHECK (new_state IN ('new', 'review')),
+    new_repetitions INTEGER NOT NULL DEFAULT 0,
+    new_lapses INTEGER NOT NULL DEFAULT 0,
+    new_stability REAL NOT NULL DEFAULT 2.5,
+    new_difficulty REAL NOT NULL DEFAULT 5.0,
+    old_interval_minutes INTEGER NOT NULL,
+    new_interval_minutes INTEGER NOT NULL,
+    old_due_at TEXT NOT NULL,
+    new_due_at TEXT NOT NULL,
+    elapsed_days REAL NOT NULL,
+    retrievability REAL NOT NULL,
+    request_retention REAL NOT NULL,
+    profile TEXT NOT NULL DEFAULT 'STANDARD' CHECK (profile IN ('INTENSIVE', 'STANDARD', 'TRAINED')),
+    maximum_interval_days INTEGER NOT NULL,
+    min_minutes INTEGER NOT NULL,
+    fsrs_weights_version TEXT NOT NULL,
+    scheduler_version TEXT NOT NULL,
+    note_model_id TEXT,
+    card_template_id TEXT,
+    content_hash TEXT,
+    client TEXT,
+    fsrs_weight_set_id TEXT
+  );
+
+  -- Trained FSRS weight sets (history of every applied optimization run)
+  CREATE TABLE IF NOT EXISTS fsrs_weight_sets (
+    id TEXT PRIMARY KEY,
+    weights TEXT NOT NULL,
+    trained_at TEXT NOT NULL,
+    reviews_trained INTEGER NOT NULL DEFAULT 0,
+    cards_trained INTEGER NOT NULL DEFAULT 0,
+    before_log_loss REAL,
+    after_log_loss REAL,
+    steps INTEGER NOT NULL DEFAULT 0,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    weights_version TEXT NOT NULL DEFAULT 'fsrs-6',
+    created TEXT NOT NULL,
+    modified TEXT NOT NULL,
+    deleted_at TEXT
+  );
+
+  -- Custom decks table
+  CREATE TABLE IF NOT EXISTS custom_decks (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    deck_type TEXT NOT NULL DEFAULT 'manual',
+    filter_definition TEXT,
+    last_reviewed TEXT,
+    created TEXT NOT NULL,
+    modified TEXT NOT NULL,
+    deleted_at TEXT
+  );
+
+  -- Custom deck cards junction table (many-to-many)
+  CREATE TABLE IF NOT EXISTS custom_deck_cards (
+    id TEXT PRIMARY KEY,
+    custom_deck_id TEXT NOT NULL,
+    flashcard_id TEXT NOT NULL,
+    created TEXT NOT NULL,
+    UNIQUE(custom_deck_id, flashcard_id),
+    FOREIGN KEY (custom_deck_id) REFERENCES custom_decks(id) ON DELETE CASCADE,
+    FOREIGN KEY (flashcard_id) REFERENCES flashcards(id) ON DELETE CASCADE
+  );
+
+  -- Custom deck card tombstones (local-only; tracks junction-table removals for sync log idempotency)
+  CREATE TABLE IF NOT EXISTS custom_deck_card_tombstones (
+    custom_deck_id TEXT NOT NULL,
+    flashcard_id TEXT NOT NULL,
+    removed_at_hlc TEXT NOT NULL,
+    PRIMARY KEY (custom_deck_id, flashcard_id)
+  );
+
+  -- Sync log idempotency table (local-only; per-device high-water marks for applied ops)
+  CREATE TABLE IF NOT EXISTS journal_state (
+    source_device_id TEXT PRIMARY KEY,
+    last_applied_seq INTEGER NOT NULL,
+    last_applied_hlc TEXT NOT NULL,
+    last_applied_at TEXT NOT NULL,
+    byte_offset INTEGER NOT NULL DEFAULT 0
+  );
+
+  -- Durable anchor-key -> card-id bindings. Preserved across migrations and
+  -- merged append-only, so a rebuilt or fresh database can re-attach cards
+  -- parsed from anchored files to their original ids and review history.
+  CREATE TABLE IF NOT EXISTS anchor_bindings (
+    anchor TEXT PRIMARY KEY,
+    flashcard_id TEXT NOT NULL,
+    created TEXT NOT NULL
+  );
+
+  -- Durable per-card suspend/bury state. Preserved across migrations and
+  -- merged last-writer-wins on its own modified timestamp; the matching
+  -- flashcards columns are a query-time cache mirrored from these rows.
+  CREATE TABLE IF NOT EXISTS card_state_overlays (
+    flashcard_id TEXT PRIMARY KEY,
+    suspended_at TEXT,
+    buried_until TEXT,
+    modified TEXT NOT NULL
+  );
+
+  -- Cram (drill) sessions: isolated from real scheduling \u2014 no review_logs,
+  -- no flashcard mutations. deck_key is FileDeck.id / DeckGroup.tag / CustomDeck.id.
+  CREATE TABLE IF NOT EXISTS cram_sessions (
+    id TEXT PRIMARY KEY,
+    deck_key TEXT NOT NULL,
+    deck_kind TEXT NOT NULL CHECK (deck_kind IN ('file', 'group', 'custom')),
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    goal_total INTEGER NOT NULL DEFAULT 0,
+    graduated_count INTEGER NOT NULL DEFAULT 0,
+    created TEXT NOT NULL,
+    modified TEXT NOT NULL
+  );
+
+  -- Per-card ephemeral cram state (temporary FSRS-like state, disposable).
+  CREATE TABLE IF NOT EXISTS cram_cards (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    flashcard_id TEXT NOT NULL,
+    temp_state TEXT NOT NULL DEFAULT 'new' CHECK (temp_state IN ('new', 'review')),
+    temp_stability REAL NOT NULL DEFAULT 0,
+    temp_difficulty REAL NOT NULL DEFAULT 5.0,
+    temp_interval REAL NOT NULL DEFAULT 0,
+    temp_due_at TEXT NOT NULL,
+    reps INTEGER NOT NULL DEFAULT 0,
+    graduated_at TEXT,
+    created TEXT NOT NULL,
+    modified TEXT NOT NULL,
+    FOREIGN KEY (session_id) REFERENCES cram_sessions(id) ON DELETE CASCADE,
+    FOREIGN KEY (flashcard_id) REFERENCES flashcards(id) ON DELETE CASCADE
+  );
+
+  -- Exam attempts: append-only, immutable once ended; only ended attempts are
+  -- persisted (the session row is the commit marker for its answers). Merged
+  -- as a union by id. deck_key is FileDeck.id / DeckGroup.tag / CustomDeck.id.
+  -- No enum CHECKs: these tables persist across versions, so a CHECK would
+  -- force a rebuild the day a new value lands; the writer enforces values.
+  CREATE TABLE IF NOT EXISTS exam_sessions (
+    id TEXT PRIMARY KEY,
+    deck_key TEXT NOT NULL,
+    deck_kind TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT NOT NULL,
+    config_json TEXT NOT NULL,
+    question_count INTEGER NOT NULL,
+    correct_count INTEGER NOT NULL,
+    score_pct REAL NOT NULL,
+    passed INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    created TEXT NOT NULL
+  );
+
+  -- Per-question answer snapshots (display texts; grading is by option index
+  -- in memory). id is deterministic: sessionId || ':' || ordinal. No FKs at
+  -- all: flashcard_id outlives card deletion (review_logs semantics), and
+  -- session_id can't reference exam_sessions because answers are written
+  -- BEFORE their session row \u2014 the session row is the commit marker.
+  CREATE TABLE IF NOT EXISTS exam_answers (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    flashcard_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    question_type TEXT NOT NULL,
+    grading_method TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    correct_answer TEXT NOT NULL,
+    given_answer TEXT NOT NULL,
+    is_correct INTEGER NOT NULL,
+    time_ms INTEGER,
+    created TEXT NOT NULL
+  );
+
+
+  -- AI workbench. A session is a source plus a selection plus everything that
+  -- came out of it; a staged card is a proposal with a verdict and a lineage.
+  -- Both are mutable and merge newer-wins by modified, like the cram tables,
+  -- so a pile started on one device can be triaged on another.
+  --
+  -- No enum CHECKs: these persist across versions, so a CHECK would force a
+  -- rebuild the day a new card type or origin lands; the writer enforces values.
+  CREATE TABLE IF NOT EXISTS ai_sessions (
+    id TEXT PRIMARY KEY,
+    -- pdf | note | selection
+    source_kind TEXT NOT NULL,
+    source_ref TEXT NOT NULL,
+    -- The hash already computed for the OCR cache, so a resumed session finds
+    -- its transcribed pages instead of paying for them twice.
+    source_hash TEXT,
+    -- JSON array of chapter ids, so Resume restores the tree as it was left.
+    selected_ids TEXT NOT NULL DEFAULT '[]',
+    deck_id TEXT,
+    profile_id TEXT,
+    model TEXT,
+    spend_cents REAL NOT NULL DEFAULT 0,
+    -- Append-only JSON log of prompts and answers: refinement adds a turn, it
+    -- never rewrites one.
+    turns TEXT NOT NULL DEFAULT '[]',
+    archived INTEGER NOT NULL DEFAULT 0,
+    touched_at TEXT NOT NULL,
+    created TEXT NOT NULL,
+    modified TEXT NOT NULL,
+    -- JSON notebook: its name and sources; NULL on sessions from before notebooks.
+    -- Last, so rows read by position keep the columns before it where they were.
+    notebook TEXT
+  );
+
+  -- Proposals, not cards. These never reach the vault until they are saved, so
+  -- nothing here has a foreign key into flashcards: a staged card may never
+  -- become one, and one that does outlives its session.
+  CREATE TABLE IF NOT EXISTS ai_staged_cards (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    front TEXT NOT NULL,
+    back TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    -- basic | cloze | reversed | occlusion | mcq
+    card_type TEXT NOT NULL DEFAULT 'basic',
+    -- MCQ only. options is a JSON array of strings; correct a JSON array of
+    -- indices \u2014 one is single-answer, several is multi-select graded
+    -- all-or-nothing.
+    options TEXT,
+    correct TEXT,
+    explanation TEXT,
+    -- Cached result of the local parse check, so a question is never saved only
+    -- to be skipped later by the exam setup dialog.
+    valid INTEGER,
+    source_page INTEGER,
+    section_idx INTEGER,
+    concept_id TEXT,
+    -- proposed | kept | saved | discarded | superseded. saved is terminal: the card is in
+    -- the vault now, and a merge must never walk it back.
+    status TEXT NOT NULL DEFAULT 'proposed',
+    -- pass | flagged, plus a JSON array of rubric codes. NULL verdict means the
+    -- critique has not run or could not \u2014 which is not the same as passing.
+    rubric_verdict TEXT,
+    rubric_codes TEXT,
+    fix_proposal TEXT,
+    -- Lineage. A split writes children and leaves the parent discarded; a
+    -- rewrite keeps the original behind its replacement. Nothing is deleted, so
+    -- what the AI replaced stays readable and a fix can be undone.
+    parent_id TEXT,
+    -- generate | chat_capture | split | rewrite | add_context
+    origin TEXT NOT NULL DEFAULT 'generate',
+    -- The front-text id this card would be saved under, checked against the
+    -- destination deck before it is staged.
+    dedup_hash TEXT,
+    created TEXT NOT NULL,
+    modified TEXT NOT NULL,
+    -- The notebook source the card came from (a PDF hash, note:<path>, photos:<id>).
+    source_key TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_ai_staged_session ON ai_staged_cards(session_id, status);
+  CREATE INDEX IF NOT EXISTS idx_ai_staged_dedup ON ai_staged_cards(dedup_hash);
+  CREATE INDEX IF NOT EXISTS idx_ai_sessions_touched ON ai_sessions(archived, touched_at);
+
+
+  -- Examinable concepts extracted from a source, cached by its hash so one pass
+  -- serves every session over that PDF.
+  CREATE TABLE IF NOT EXISTS ai_source_concepts (
+    id TEXT PRIMARY KEY,
+    source_hash TEXT NOT NULL,
+    page INTEGER NOT NULL,
+    term TEXT NOT NULL,
+    blurb TEXT NOT NULL DEFAULT '',
+    created TEXT NOT NULL,
+    modified TEXT NOT NULL
+  );
+
+  -- Which pages have been through extraction. Without this a page with no
+  -- concepts is indistinguishable from one nobody has read, and a solutions page
+  -- would be reported as a gap forever.
+  CREATE TABLE IF NOT EXISTS ai_source_extractions (
+    source_hash TEXT NOT NULL,
+    page INTEGER NOT NULL,
+    created TEXT NOT NULL,
+    PRIMARY KEY (source_hash, page)
+  );
+  CREATE INDEX IF NOT EXISTS idx_ai_concepts_source ON ai_source_concepts(source_hash, page);
+
+  -- Insert DEFAULT profile
+  INSERT OR IGNORE INTO deckprofiles (
+    id, name,
+    has_new_cards_limit_enabled, new_cards_per_day,
+    has_review_cards_limit_enabled, review_cards_per_day,
+    header_level, review_order,
+    learning_steps, relearning_steps,
+    fsrs_request_retention, fsrs_profile,
+    is_default, created, modified
+  ) VALUES (
+    'profile_default',
+    'DEFAULT',
+    0, 20,
+    0, 100,
+    2, 'due-date',
+    '1m', '10m',
+    0.9, 'STANDARD',
+    1,
+    datetime('now'),
+    datetime('now')
+  );
+
+  -- Insert preinstalled per-header-level + review profiles
+  ${SEED_PRESET_PROFILES_SQL}
+
+  -- Create indexes
+  CREATE INDEX IF NOT EXISTS idx_deckprofiles_name ON deckprofiles(name);
+  CREATE INDEX IF NOT EXISTS idx_deckprofiles_is_default ON deckprofiles(is_default);
+  CREATE INDEX IF NOT EXISTS idx_profile_tag_mappings_profile ON profile_tag_mappings(profile_id);
+  CREATE INDEX IF NOT EXISTS idx_profile_tag_mappings_tag ON profile_tag_mappings(tag);
+  CREATE INDEX IF NOT EXISTS idx_decks_profile_id ON decks(profile_id);
+  CREATE INDEX IF NOT EXISTS idx_decks_tag ON decks(tag);
+  CREATE INDEX IF NOT EXISTS idx_deck_templates_source ON deck_templates(source_file);
+  CREATE INDEX IF NOT EXISTS idx_flashcards_deck_id ON flashcards(deck_id);
+  CREATE INDEX IF NOT EXISTS idx_flashcards_due_date ON flashcards(due_date);
+  CREATE INDEX IF NOT EXISTS idx_flashcards_suspended ON flashcards(suspended_at);
+  CREATE INDEX IF NOT EXISTS idx_flashcards_buried ON flashcards(buried_until);
+  CREATE INDEX IF NOT EXISTS idx_review_sessions_deck_id ON review_sessions(deck_id);
+  CREATE INDEX IF NOT EXISTS idx_review_logs_flashcard_id ON review_logs(flashcard_id);
+  CREATE INDEX IF NOT EXISTS idx_review_logs_session_id ON review_logs(session_id);
+  CREATE INDEX IF NOT EXISTS idx_review_logs_reviewed_at ON review_logs(reviewed_at);
+
+  -- Forecast-optimized indexes
+  CREATE INDEX IF NOT EXISTS idx_flashcards_deck_due ON flashcards(deck_id, due_date);
+  CREATE INDEX IF NOT EXISTS idx_review_logs_join ON review_logs(flashcard_id, reviewed_at);
+  -- Cloze sibling/group lookups filter by (deck_id, front).
+  CREATE INDEX IF NOT EXISTS idx_flashcards_deck_front ON flashcards(deck_id, front);
+
+  -- Anchor indexes
+  CREATE INDEX IF NOT EXISTS idx_flashcards_anchor ON flashcards(anchor);
+  CREATE INDEX IF NOT EXISTS idx_anchor_bindings_flashcard ON anchor_bindings(flashcard_id);
+
+  -- Custom deck indexes
+  CREATE INDEX IF NOT EXISTS idx_custom_deck_cards_deck ON custom_deck_cards(custom_deck_id);
+  CREATE INDEX IF NOT EXISTS idx_custom_deck_cards_card ON custom_deck_cards(flashcard_id);
+
+  -- Cram indexes (queue lookup = earliest non-graduated by due time)
+  CREATE INDEX IF NOT EXISTS idx_cram_cards_queue ON cram_cards(session_id, graduated_at, temp_due_at);
+  CREATE INDEX IF NOT EXISTS idx_cram_cards_flashcard ON cram_cards(flashcard_id);
+  CREATE INDEX IF NOT EXISTS idx_cram_sessions_deck ON cram_sessions(deck_key);
+
+  -- Exam indexes (attempt history by selection; answers by session)
+  CREATE INDEX IF NOT EXISTS idx_exam_sessions_deck ON exam_sessions(deck_key);
+  CREATE INDEX IF NOT EXISTS idx_exam_answers_session ON exam_answers(session_id);
+
+  -- Tombstone indexes (so live-row scans stay cheap)
+  CREATE INDEX IF NOT EXISTS idx_deckprofiles_live ON deckprofiles(deleted_at);
+  CREATE INDEX IF NOT EXISTS idx_profile_tag_mappings_live ON profile_tag_mappings(deleted_at);
+  CREATE INDEX IF NOT EXISTS idx_custom_decks_live ON custom_decks(deleted_at);
+
+  -- Trained weight set indexes (active = newest live by trained_at)
+  CREATE INDEX IF NOT EXISTS idx_fsrs_weight_sets_live ON fsrs_weight_sets(deleted_at);
+  CREATE INDEX IF NOT EXISTS idx_fsrs_weight_sets_trained_at ON fsrs_weight_sets(trained_at);
+
+  ${DECK_ARCHIVES_SQL}
+  ${STUDY_GOALS_SQL}
+
+  ${CARD_TAGS_SQL}
+
+  ${DIRECTORY_TABLES_SQL}
+
+  -- Set schema version
+  PRAGMA user_version = ${CURRENT_SCHEMA_VERSION};
+
+  COMMIT;
+  PRAGMA foreign_keys = ON;
+`;
+var ARCHIVED_DECK_IDS = "SELECT deck_id FROM deck_archives WHERE archived_at IS NOT NULL";
+var NOT_ARCHIVED = `deck_id NOT IN (${ARCHIVED_DECK_IDS})`;
+var DECK_ROW = "decks.*, (SELECT a.archived_at FROM deck_archives a WHERE a.deck_id = decks.id) AS archived_at";
+var CUSTOM_DECK_SERVES = `f.deck_id NOT IN (SELECT d.id FROM decks d JOIN deckprofiles p ON p.id = d.profile_id WHERE p.exam_enabled = 1 AND p.deleted_at IS NULL) AND f.${NOT_ARCHIVED}`;
+var SQL_QUERIES = {
+  // AI workbench
+  INSERT_AI_SESSION: `
+    INSERT INTO ai_sessions (
+      id, source_kind, source_ref, source_hash, selected_ids,
+      deck_id, profile_id, model, spend_cents, turns,
+      archived, touched_at, created, modified, notebook
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `,
+  // An upsert rather than REPLACE: the pile is rewritten whole on every save, and
+  // REPLACE reset `created` and `modified` on every card, re-counting old cards as new.
+  INSERT_AI_STAGED_CARD: `
+    INSERT INTO ai_staged_cards (
+      id, session_id, front, back, notes, card_type,
+      options, correct, explanation, valid,
+      source_page, section_idx, concept_id, status,
+      rubric_verdict, rubric_codes, fix_proposal,
+      parent_id, origin, dedup_hash, created, modified, source_key
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      session_id = excluded.session_id,
+      front = excluded.front,
+      back = excluded.back,
+      notes = excluded.notes,
+      card_type = excluded.card_type,
+      options = excluded.options,
+      correct = excluded.correct,
+      explanation = excluded.explanation,
+      valid = excluded.valid,
+      source_page = excluded.source_page,
+      section_idx = excluded.section_idx,
+      concept_id = excluded.concept_id,
+      status = excluded.status,
+      rubric_verdict = excluded.rubric_verdict,
+      rubric_codes = excluded.rubric_codes,
+      fix_proposal = excluded.fix_proposal,
+      parent_id = excluded.parent_id,
+      origin = excluded.origin,
+      dedup_hash = excluded.dedup_hash,
+      -- A writer that does not know the column sends NULL; that keeps what is there.
+      source_key = COALESCE(excluded.source_key, ai_staged_cards.source_key),
+      modified = CASE WHEN
+        ai_staged_cards.session_id IS NOT excluded.session_id
+        OR ai_staged_cards.front IS NOT excluded.front
+        OR ai_staged_cards.back IS NOT excluded.back
+        OR ai_staged_cards.notes IS NOT excluded.notes
+        OR ai_staged_cards.card_type IS NOT excluded.card_type
+        OR ai_staged_cards.options IS NOT excluded.options
+        OR ai_staged_cards.correct IS NOT excluded.correct
+        OR ai_staged_cards.explanation IS NOT excluded.explanation
+        OR ai_staged_cards.valid IS NOT excluded.valid
+        OR ai_staged_cards.source_page IS NOT excluded.source_page
+        OR ai_staged_cards.section_idx IS NOT excluded.section_idx
+        OR ai_staged_cards.concept_id IS NOT excluded.concept_id
+        OR ai_staged_cards.status IS NOT excluded.status
+        OR ai_staged_cards.rubric_verdict IS NOT excluded.rubric_verdict
+        OR ai_staged_cards.rubric_codes IS NOT excluded.rubric_codes
+        OR ai_staged_cards.fix_proposal IS NOT excluded.fix_proposal
+        OR ai_staged_cards.parent_id IS NOT excluded.parent_id
+        OR ai_staged_cards.origin IS NOT excluded.origin
+        OR ai_staged_cards.dedup_hash IS NOT excluded.dedup_hash
+        OR (excluded.source_key IS NOT NULL AND ai_staged_cards.source_key IS NOT excluded.source_key)
+        THEN excluded.modified ELSE ai_staged_cards.modified END
+  `,
+  // Deck operations
+  INSERT_DECK: `
+    INSERT OR REPLACE INTO decks (
+      id, name, filepath, tag, last_reviewed, profile_id, created, modified
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `,
+  GET_DECK_BY_TAG: `SELECT ${DECK_ROW} FROM decks WHERE tag = ?`,
+  GET_DECK_BY_FILEPATH: `SELECT ${DECK_ROW} FROM decks WHERE filepath = ?`,
+  GET_DECK_BY_ID: `SELECT ${DECK_ROW} FROM decks WHERE id = ?`,
+  GET_ALL_DECKS: `SELECT ${DECK_ROW} FROM decks ORDER BY name`,
+  UPDATE_DECK_TIMESTAMP: `
+    UPDATE decks
+    SET modified = ?
+    WHERE id = ?
+  `,
+  UPDATE_DECK_LAST_REVIEWED: `
+    UPDATE decks
+    SET last_reviewed = ?, modified = ?
+    WHERE id = ?
+  `,
+  UPDATE_DECK_FILE_TAGS: `
+    UPDATE decks
+    SET file_tags = ?
+    WHERE id = ?
+  `,
+  // Deck template cache (synced from the template folder)
+  UPSERT_DECK_TEMPLATE: `
+    INSERT OR REPLACE INTO deck_templates (
+      id, source_file, tags, front_template, front_type,
+      back_template, back_type, notes_template, notes_type, created, modified
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `,
+  GET_ALL_DECK_TEMPLATES: `SELECT * FROM deck_templates`,
+  DELETE_DECK_TEMPLATE_BY_FILE: `DELETE FROM deck_templates WHERE source_file = ?`,
+  UPDATE_DECK_TEMPLATE_SOURCE_FILE: `
+    UPDATE deck_templates SET id = ?, source_file = ?, modified = ? WHERE source_file = ?
+  `,
+  // Local-per-device: tracks file.stat.mtime of the source markdown the
+  // last time we parsed it. Used by the mtime gate in syncFlashcardsForDeck.
+  GET_DECK_LAST_SYNCED_MTIME: `
+    SELECT last_synced_mtime FROM decks WHERE id = ?
+  `,
+  UPDATE_DECK_LAST_SYNCED_MTIME: `
+    UPDATE decks SET last_synced_mtime = ? WHERE id = ?
+  `,
+  // Used when a profile change forces a reparse: zeroes the mtime for every
+  // deck pointing at the given profile so the next sync re-parses them.
+  CLEAR_LAST_SYNCED_MTIME_BY_PROFILE: `
+    UPDATE decks SET last_synced_mtime = 0 WHERE profile_id = ?
+  `,
+  RENAME_DECK: `
+    UPDATE decks
+    SET id = ?, name = ?, filepath = ?, modified = ?
+    WHERE id = ?
+  `,
+  DELETE_DECK_BY_FILEPATH: `DELETE FROM decks WHERE filepath = ?`,
+  DELETE_DECK: `DELETE FROM decks WHERE id = ?`,
+  GET_DECKS_BY_TAG: `SELECT ${DECK_ROW} FROM decks WHERE tag = ? ORDER BY name`,
+  // Profile operations
+  INSERT_PROFILE: `
+    INSERT INTO deckprofiles (
+      id, name,
+      has_new_cards_limit_enabled, new_cards_per_day,
+      has_review_cards_limit_enabled, review_cards_per_day,
+      header_level, review_order,
+      learning_steps, relearning_steps,
+      fsrs_request_retention, fsrs_profile,
+      cloze_enabled, cloze_show_context,
+      is_default, created, modified, extra_header_levels,
+      exam_enabled, exam_settings,
+      tts_voice, tts_rate, tts_lang, new_card_order, cloze_group_by_line, inline_cards, group_daily_limits, bury_related_cards
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `,
+  GET_PROFILE_BY_ID: `
+    SELECT id, name, has_new_cards_limit_enabled, new_cards_per_day,
+      has_review_cards_limit_enabled, review_cards_per_day,
+      header_level, review_order, learning_steps, relearning_steps,
+      fsrs_request_retention, fsrs_profile,
+      cloze_enabled, cloze_show_context,
+      is_default, created, modified, extra_header_levels,
+      exam_enabled, exam_settings,
+      tts_voice, tts_rate, tts_lang, new_card_order, cloze_group_by_line, inline_cards, group_daily_limits, bury_related_cards
+    FROM deckprofiles WHERE id = ? AND deleted_at IS NULL
+  `,
+  GET_PROFILE_BY_NAME: `
+    SELECT id, name, has_new_cards_limit_enabled, new_cards_per_day,
+      has_review_cards_limit_enabled, review_cards_per_day,
+      header_level, review_order, learning_steps, relearning_steps,
+      fsrs_request_retention, fsrs_profile,
+      cloze_enabled, cloze_show_context,
+      is_default, created, modified, extra_header_levels,
+      exam_enabled, exam_settings,
+      tts_voice, tts_rate, tts_lang, new_card_order, cloze_group_by_line, inline_cards, group_daily_limits, bury_related_cards
+    FROM deckprofiles WHERE name = ? AND deleted_at IS NULL
+  `,
+  GET_ALL_PROFILES: `
+    SELECT id, name, has_new_cards_limit_enabled, new_cards_per_day,
+      has_review_cards_limit_enabled, review_cards_per_day,
+      header_level, review_order, learning_steps, relearning_steps,
+      fsrs_request_retention, fsrs_profile,
+      cloze_enabled, cloze_show_context,
+      is_default, created, modified, extra_header_levels,
+      exam_enabled, exam_settings,
+      tts_voice, tts_rate, tts_lang, new_card_order, cloze_group_by_line, inline_cards, group_daily_limits, bury_related_cards
+    FROM deckprofiles
+    WHERE deleted_at IS NULL
+    ORDER BY CASE WHEN is_default = 1 THEN 0 ELSE 1 END, name
+  `,
+  GET_DEFAULT_PROFILE: `
+    SELECT id, name, has_new_cards_limit_enabled, new_cards_per_day,
+      has_review_cards_limit_enabled, review_cards_per_day,
+      header_level, review_order, learning_steps, relearning_steps,
+      fsrs_request_retention, fsrs_profile,
+      cloze_enabled, cloze_show_context,
+      is_default, created, modified, extra_header_levels,
+      exam_enabled, exam_settings,
+      tts_voice, tts_rate, tts_lang, new_card_order, cloze_group_by_line, inline_cards, group_daily_limits, bury_related_cards
+    FROM deckprofiles WHERE is_default = 1 AND deleted_at IS NULL LIMIT 1
+  `,
+  UPDATE_PROFILE: `
+    UPDATE deckprofiles SET
+      name = ?,
+      has_new_cards_limit_enabled = ?, new_cards_per_day = ?,
+      has_review_cards_limit_enabled = ?, review_cards_per_day = ?,
+      header_level = ?, review_order = ?,
+      learning_steps = ?, relearning_steps = ?,
+      fsrs_request_retention = ?, fsrs_profile = ?,
+      cloze_enabled = ?, cloze_show_context = ?,
+      extra_header_levels = ?,
+      exam_enabled = ?, exam_settings = ?,
+      tts_voice = ?, tts_rate = ?, tts_lang = ?,
+      new_card_order = ?, cloze_group_by_line = ?, inline_cards = ?, group_daily_limits = ?, bury_related_cards = ?,
+      modified = ?
+    WHERE id = ? AND deleted_at IS NULL
+  `,
+  // Soft delete: refuse to tombstone the default profile, set deleted_at and bump modified.
+  // Pass the same ISO timestamp for both ? params.
+  DELETE_PROFILE: `UPDATE deckprofiles SET deleted_at = ?, modified = ? WHERE id = ? AND is_default = 0 AND deleted_at IS NULL`,
+  // Trained FSRS weight sets
+  INSERT_WEIGHT_SET: `
+    INSERT INTO fsrs_weight_sets (
+      id, weights, trained_at, reviews_trained, cards_trained,
+      before_log_loss, after_log_loss, steps, duration_ms, weights_version,
+      created, modified, deleted_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `,
+  // Active set = newest live training run of a model this build schedules with.
+  GET_ACTIVE_WEIGHT_SET: `
+    SELECT id, weights, trained_at, reviews_trained, cards_trained,
+      before_log_loss, after_log_loss, steps, duration_ms, weights_version,
+      created, modified, deleted_at
+    FROM fsrs_weight_sets
+    WHERE deleted_at IS NULL
+      AND weights_version IN (${SUPPORTED_WEIGHTS_VERSIONS.map((v) => `'${v}'`).join(", ")})
+    ORDER BY trained_at DESC
+    LIMIT 1
+  `,
+  GET_ALL_WEIGHT_SETS: `
+    SELECT id, weights, trained_at, reviews_trained, cards_trained,
+      before_log_loss, after_log_loss, steps, duration_ms, weights_version,
+      created, modified, deleted_at
+    FROM fsrs_weight_sets
+    WHERE deleted_at IS NULL
+    ORDER BY trained_at DESC
+  `,
+  // Reset to defaults: soft-delete every live weight set. Same ISO timestamp for both ? params.
+  CLEAR_WEIGHT_SETS: `UPDATE fsrs_weight_sets SET deleted_at = ?, modified = ? WHERE deleted_at IS NULL`,
+  // Live sets of a model older builds must not read: their deleted_at is HIDDEN_LIVE_SET. Param: weights_version.
+  GET_LIVE_HIDDEN_WEIGHT_SETS: `
+    SELECT id, weights, trained_at, reviews_trained, cards_trained,
+      before_log_loss, after_log_loss, steps, duration_ms, weights_version,
+      created, modified, deleted_at
+    FROM fsrs_weight_sets
+    WHERE weights_version = ? AND deleted_at = '${HIDDEN_LIVE_SET}'
+    ORDER BY trained_at DESC
+  `,
+  // Params: deleted_at, modified, weights_version.
+  CLEAR_HIDDEN_WEIGHT_SETS: `UPDATE fsrs_weight_sets SET deleted_at = ?, modified = ? WHERE weights_version = ? AND deleted_at = '${HIDDEN_LIVE_SET}'`,
+  // A card's review history for replaying its memory, oldest first; seed marks a state an import wrote. Param: flashcard_id.
+  GET_CARD_MEMORY_REVIEWS: `
+    SELECT flashcard_id, rating, reviewed_at, last_reviewed_at, old_state, old_stability, old_difficulty,
+      (id GLOB 'log_migrate_*') AS seed, new_stability, new_difficulty
+    FROM review_logs
+    WHERE flashcard_id = ?
+    ORDER BY reviewed_at ASC
+  `,
+  // Every card's review history, grouped by card and oldest first.
+  GET_ALL_MEMORY_REVIEWS: `
+    SELECT flashcard_id, rating, reviewed_at, last_reviewed_at, old_state, old_stability, old_difficulty,
+      (id GLOB 'log_migrate_*') AS seed, new_stability, new_difficulty
+    FROM review_logs
+    ORDER BY flashcard_id, reviewed_at ASC
+  `,
+  COUNT_DECKS_USING_PROFILE: `
+    SELECT COUNT(*) as count FROM decks WHERE profile_id = ?
+  `,
+  RESET_DECKS_TO_DEFAULT_PROFILE: `
+    UPDATE decks SET profile_id = ?, modified = ? WHERE profile_id = ?
+  `,
+  GET_DECKS_BY_PROFILE: `
+    SELECT ${DECK_ROW} FROM decks WHERE profile_id = ? ORDER BY name
+  `,
+  // Profile tag mapping operations.
+  // Inserts always clear deleted_at so a re-mapped tag after a soft-delete revives correctly.
+  INSERT_PROFILE_TAG_MAPPING: `
+    INSERT INTO profile_tag_mappings (id, profile_id, tag, created, deleted_at)
+    VALUES (?, ?, ?, ?, NULL)
+    ON CONFLICT(tag) DO UPDATE SET
+      id = excluded.id,
+      profile_id = excluded.profile_id,
+      created = excluded.created,
+      deleted_at = NULL
+  `,
+  GET_TAG_MAPPINGS_FOR_PROFILE: `
+    SELECT * FROM profile_tag_mappings WHERE profile_id = ? AND deleted_at IS NULL
+  `,
+  GET_ALL_TAG_MAPPINGS: `
+    SELECT * FROM profile_tag_mappings WHERE deleted_at IS NULL
+  `,
+  GET_PROFILE_FOR_TAG: `
+    SELECT * FROM profile_tag_mappings WHERE tag = ? AND deleted_at IS NULL
+  `,
+  // Soft delete. Pass an ISO timestamp.
+  DELETE_TAG_MAPPING: `
+    UPDATE profile_tag_mappings SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL
+  `,
+  // Soft delete all mappings owned by a profile.
+  DELETE_TAG_MAPPINGS_FOR_PROFILE: `
+    UPDATE profile_tag_mappings SET deleted_at = ? WHERE profile_id = ? AND deleted_at IS NULL
+  `,
+  // Flashcard operations
+  INSERT_FLASHCARD: `
+    INSERT OR REPLACE INTO flashcards (
+      id, deck_id, front, back, type, source_file, content_hash, breadcrumb, notes,
+      cloze_text, cloze_order, source_node_id, edge_id, hint,
+      state, due_date, interval, repetitions,
+      difficulty, stability, lapses, last_reviewed, created, modified, tags,
+      suspended_at, buried_until, template_row
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `,
+  DELETE_FLASHCARD: `DELETE FROM flashcards WHERE id = ?`,
+  UPDATE_FLASHCARD_DECK_IDS: `
+    UPDATE flashcards SET deck_id = ? WHERE deck_id = ?
+  `,
+  GET_FLASHCARDS_BY_DECK: `SELECT * FROM flashcards WHERE deck_id = ? ORDER BY created, rowid`,
+  GET_DUE_FLASHCARDS: `SELECT * FROM flashcards
+    WHERE deck_id = ? AND due_date <= ?
+      AND suspended_at IS NULL
+      AND ${NOT_ARCHIVED}
+      AND (buried_until IS NULL OR buried_until <= ?)
+    ORDER BY due_date`,
+  DELETE_FLASHCARDS_BY_FILE: `DELETE FROM flashcards WHERE source_file = ?`,
+  SET_DECK_CARD_SOURCE_PATH: `UPDATE flashcards SET source_file = ? WHERE deck_id = ? AND source_file IS NOT ?`,
+  // Points every note deck's cards at the deck's current path.
+  REPAIR_CARD_SOURCE_PATHS: `
+    UPDATE flashcards
+    SET source_file = (SELECT d.filepath FROM decks d WHERE d.id = flashcards.deck_id)
+    WHERE deck_id IN (SELECT id FROM decks WHERE filepath NOT LIKE 'decks-directory:%')
+      AND source_file IS NOT (SELECT d.filepath FROM decks d WHERE d.id = flashcards.deck_id)
+  `,
+  GET_NEW_CARDS_FOR_REVIEW: `
+    SELECT * FROM flashcards
+    WHERE deck_id = ? AND due_date <= ? AND state = 'new'
+      AND suspended_at IS NULL
+      AND ${NOT_ARCHIVED}
+      AND (buried_until IS NULL OR buried_until <= ?)
+    ORDER BY due_date
+  `,
+  GET_REVIEW_CARDS_FOR_REVIEW: `
+    SELECT * FROM flashcards
+    WHERE deck_id = ? AND due_date <= ? AND state = 'review'
+      AND suspended_at IS NULL
+      AND ${NOT_ARCHIVED}
+      AND (buried_until IS NULL OR buried_until <= ?)
+    ORDER BY due_date
+  `,
+  // Review log operations
+  INSERT_REVIEW_LOG: `
+    INSERT INTO review_logs (
+      id, flashcard_id, session_id, last_reviewed_at, shown_at, reviewed_at,
+      rating, rating_label, time_elapsed_ms,
+      old_state, old_repetitions, old_lapses, old_stability, old_difficulty,
+      new_state, new_repetitions, new_lapses, new_stability, new_difficulty,
+      old_interval_minutes, new_interval_minutes, old_due_at, new_due_at,
+      elapsed_days, retrievability,
+      request_retention, profile, maximum_interval_days, min_minutes,
+      fsrs_weights_version, scheduler_version,
+      note_model_id, card_template_id, content_hash, client
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `,
+  GET_LATEST_REVIEW_LOG: `
+    SELECT
+      rl.id, rl.flashcard_id, rl.last_reviewed_at, rl.shown_at, rl.reviewed_at,
+      rl.rating, rl.rating_label, rl.time_elapsed_ms,
+      rl.old_state, rl.old_repetitions, rl.old_lapses, rl.old_stability, rl.old_difficulty,
+      rl.new_state, rl.new_repetitions, rl.new_lapses, rl.new_stability, rl.new_difficulty,
+      rl.old_interval_minutes, rl.new_interval_minutes, rl.old_due_at, rl.new_due_at,
+      rl.elapsed_days, rl.retrievability,
+      rl.request_retention, rl.profile, rl.maximum_interval_days, rl.min_minutes,
+      rl.fsrs_weights_version, rl.scheduler_version,
+      rl.note_model_id, rl.card_template_id, rl.content_hash, rl.client
+    FROM review_logs rl
+    WHERE rl.flashcard_id = ?
+    ORDER BY rl.reviewed_at DESC
+    LIMIT 1
+  `,
+  // Migration helpers
+  CHECK_EXISTING_TABLES: `
+    SELECT name FROM sqlite_master
+    WHERE type='table' AND name IN ('decks', 'flashcards', 'review_logs')
+  `,
+  // Review Session operations
+  INSERT_REVIEW_SESSION: `
+    INSERT INTO review_sessions (
+      id, deck_id, started_at, ended_at, goal_total, done_unique
+    ) VALUES (?, ?, ?, ?, ?, ?)
+  `,
+  GET_REVIEW_SESSION_BY_ID: `SELECT * FROM review_sessions WHERE id = ?`,
+  UPDATE_REVIEW_SESSION_DONE_UNIQUE: `
+    UPDATE review_sessions
+    SET done_unique = ?
+    WHERE id = ?
+  `,
+  UPDATE_REVIEW_SESSION_END: `
+    UPDATE review_sessions
+    SET ended_at = ?
+    WHERE id = ?
+  `,
+  GET_ACTIVE_REVIEW_SESSION: `
+    SELECT * FROM review_sessions
+    WHERE deck_id = ? AND ended_at IS NULL
+    ORDER BY started_at DESC
+    LIMIT 1
+  `,
+  CHECK_CARD_REVIEWED_IN_SESSION: `
+    SELECT COUNT(*) as count
+    FROM review_logs
+    WHERE session_id = ? AND flashcard_id = ?
+  `,
+  RESET_DECK_FLASHCARDS: `
+    UPDATE flashcards SET
+      state = 'new',
+      due_date = datetime('now'),
+      interval = 0,
+      repetitions = 0,
+      difficulty = 5.0,
+      stability = 0,
+      lapses = 0,
+      last_reviewed = NULL,
+      buried_until = NULL,
+      modified = ?
+    WHERE deck_id = ?
+  `,
+  DELETE_REVIEW_LOGS_FOR_DECK: `
+    DELETE FROM review_logs
+    WHERE flashcard_id IN (
+      SELECT id FROM flashcards WHERE deck_id = ?
+    )
+  `,
+  DELETE_REVIEW_SESSIONS_FOR_DECK: `
+    DELETE FROM review_sessions WHERE deck_id = ?
+  `,
+  // Exam attempt operations (append-only; INSERT OR IGNORE keeps re-runs and
+  // sync-op replays idempotent)
+  INSERT_EXAM_SESSION: `
+    INSERT OR IGNORE INTO exam_sessions (
+      id, deck_key, deck_kind, started_at, ended_at, config_json,
+      question_count, correct_count, score_pct, passed, duration_ms, created
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `,
+  INSERT_EXAM_ANSWER: `
+    INSERT OR IGNORE INTO exam_answers (
+      id, session_id, flashcard_id, ordinal, question_type, grading_method,
+      prompt, correct_answer, given_answer, is_correct, time_ms, created
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `,
+  GET_EXAM_SESSIONS_FOR_DECK_KEY: `
+    SELECT * FROM exam_sessions
+    WHERE deck_key = ?
+    ORDER BY ended_at DESC
+    LIMIT ?
+  `,
+  GET_EXAM_ANSWERS_FOR_SESSION: `
+    SELECT * FROM exam_answers
+    WHERE session_id = ?
+    ORDER BY ordinal ASC
+  `,
+  // Cram (drill) operations
+  INSERT_CRAM_SESSION: `
+    INSERT INTO cram_sessions (
+      id, deck_key, deck_kind, started_at, ended_at, goal_total, graduated_count, created, modified
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `,
+  GET_CRAM_SESSION_BY_ID: `SELECT * FROM cram_sessions WHERE id = ?`,
+  GET_ACTIVE_CRAM_SESSION_FOR_DECK: `
+    SELECT * FROM cram_sessions
+    WHERE deck_key = ? AND ended_at IS NULL
+    ORDER BY started_at DESC
+    LIMIT 1
+  `,
+  UPDATE_CRAM_SESSION_PROGRESS: `
+    UPDATE cram_sessions
+    SET graduated_count = ?, modified = ?
+    WHERE id = ?
+  `,
+  UPDATE_CRAM_SESSION_END: `
+    UPDATE cram_sessions
+    SET ended_at = ?, modified = ?
+    WHERE id = ?
+  `,
+  INSERT_CRAM_CARD: `
+    INSERT OR IGNORE INTO cram_cards (
+      id, session_id, flashcard_id, temp_state, temp_stability, temp_difficulty,
+      temp_interval, temp_due_at, reps, graduated_at, created, modified
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `,
+  GET_CRAM_CARD_BY_ID: `SELECT * FROM cram_cards WHERE id = ?`,
+  GET_NEXT_CRAM_CARD: `
+    SELECT * FROM cram_cards
+    WHERE session_id = ? AND graduated_at IS NULL
+    ORDER BY temp_due_at ASC
+    LIMIT 1
+  `,
+  COUNT_REMAINING_CRAM_CARDS: `
+    SELECT COUNT(*) as count FROM cram_cards
+    WHERE session_id = ? AND graduated_at IS NULL
+  `,
+  UPDATE_CRAM_CARD: `
+    UPDATE cram_cards
+    SET temp_state = ?, temp_stability = ?, temp_difficulty = ?,
+        temp_interval = ?, temp_due_at = ?, reps = ?, modified = ?
+    WHERE id = ?
+  `,
+  GRADUATE_CRAM_CARD: `
+    UPDATE cram_cards
+    SET graduated_at = ?, reps = ?, modified = ?
+    WHERE id = ?
+  `,
+  RESTORE_CRAM_CARD: `
+    UPDATE cram_cards
+    SET temp_state = ?, temp_stability = ?, temp_difficulty = ?,
+        temp_interval = ?, temp_due_at = ?, reps = ?, graduated_at = ?, modified = ?
+    WHERE id = ?
+  `,
+  // Custom deck operations
+  // A deleted deck with the same id is revived as the new deck.
+  INSERT_CUSTOM_DECK: `
+    INSERT INTO custom_decks (id, name, deck_type, filter_definition, last_reviewed, created, modified)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      deck_type = excluded.deck_type,
+      filter_definition = excluded.filter_definition,
+      last_reviewed = excluded.last_reviewed,
+      created = excluded.created,
+      modified = excluded.modified,
+      deleted_at = NULL
+    WHERE custom_decks.deleted_at IS NOT NULL
+  `,
+  // Deleted decks keep their row, so they give up the unique name for a live one.
+  RELEASE_DELETED_CUSTOM_DECK_NAME: `
+    UPDATE custom_decks SET name = id
+    WHERE name = ? AND deleted_at IS NOT NULL AND id <> ?
+  `,
+  IS_CUSTOM_DECK_ID_LIVE: `SELECT 1 FROM custom_decks WHERE id = ? AND deleted_at IS NULL`,
+  GET_CUSTOM_DECK_BY_ID: `SELECT * FROM custom_decks WHERE id = ? AND deleted_at IS NULL`,
+  GET_CUSTOM_DECK_BY_NAME: `SELECT * FROM custom_decks WHERE name = ? AND deleted_at IS NULL`,
+  GET_ALL_CUSTOM_DECKS: `SELECT * FROM custom_decks WHERE deleted_at IS NULL ORDER BY name`,
+  UPDATE_CUSTOM_DECK: `
+    UPDATE custom_decks SET name = ?, filter_definition = ?, modified = ?
+    WHERE id = ? AND deleted_at IS NULL
+  `,
+  UPDATE_CUSTOM_DECK_LAST_REVIEWED: `
+    UPDATE custom_decks SET last_reviewed = ?, modified = ?
+    WHERE id = ? AND deleted_at IS NULL
+  `,
+  // Soft delete. Pass an ISO timestamp for both ? params.
+  DELETE_CUSTOM_DECK: `UPDATE custom_decks SET deleted_at = ?, modified = ? WHERE id = ? AND deleted_at IS NULL`,
+  // Custom deck card membership operations
+  INSERT_CUSTOM_DECK_CARD: `
+    INSERT OR IGNORE INTO custom_deck_cards (id, custom_deck_id, flashcard_id, created)
+    VALUES (?, ?, ?, ?)
+  `,
+  DELETE_CUSTOM_DECK_CARD: `
+    DELETE FROM custom_deck_cards
+    WHERE custom_deck_id = ? AND flashcard_id = ?
+  `,
+  DELETE_ALL_CUSTOM_DECK_CARDS: `
+    DELETE FROM custom_deck_cards WHERE custom_deck_id = ?
+  `,
+  GET_FLASHCARDS_FOR_CUSTOM_DECK: `
+    SELECT f.* FROM flashcards f
+    INNER JOIN custom_deck_cards cdc ON f.id = cdc.flashcard_id
+    WHERE cdc.custom_deck_id = ?
+    ORDER BY f.created
+  `,
+  GET_CUSTOM_DECKS_FOR_FLASHCARD: `
+    SELECT cd.* FROM custom_decks cd
+    INNER JOIN custom_deck_cards cdc ON cd.id = cdc.custom_deck_id
+    WHERE cdc.flashcard_id = ? AND cd.deleted_at IS NULL
+    ORDER BY cd.name
+  `,
+  GET_FLASHCARD_IDS_FOR_CUSTOM_DECK: `
+    SELECT flashcard_id FROM custom_deck_cards
+    WHERE custom_deck_id = ?
+  `,
+  // Custom deck stats
+  COUNT_NEW_CARDS_CUSTOM_DECK: `
+    SELECT COUNT(*) FROM flashcards f
+    INNER JOIN custom_deck_cards cdc ON f.id = cdc.flashcard_id
+    WHERE cdc.custom_deck_id = ? AND f.state = 'new' AND f.due_date <= ?
+      AND f.suspended_at IS NULL
+      AND (f.buried_until IS NULL OR f.buried_until <= ?)
+      AND ${CUSTOM_DECK_SERVES}
+  `,
+  COUNT_DUE_CARDS_CUSTOM_DECK: `
+    SELECT COUNT(*) FROM flashcards f
+    INNER JOIN custom_deck_cards cdc ON f.id = cdc.flashcard_id
+    WHERE cdc.custom_deck_id = ? AND f.state = 'review' AND f.due_date <= ?
+      AND f.suspended_at IS NULL
+      AND (f.buried_until IS NULL OR f.buried_until <= ?)
+      AND ${CUSTOM_DECK_SERVES}
+  `,
+  COUNT_TOTAL_CARDS_CUSTOM_DECK: `
+    SELECT COUNT(*) FROM custom_deck_cards WHERE custom_deck_id = ?
+  `,
+  // Custom deck review card selection
+  GET_DUE_CARDS_FOR_CUSTOM_DECK: `
+    SELECT f.* FROM flashcards f
+    INNER JOIN custom_deck_cards cdc ON f.id = cdc.flashcard_id
+    WHERE cdc.custom_deck_id = ? AND f.due_date <= ? AND f.state = 'review'
+      AND f.suspended_at IS NULL
+      AND (f.buried_until IS NULL OR f.buried_until <= ?)
+      AND ${CUSTOM_DECK_SERVES}
+    ORDER BY f.due_date ASC
+  `,
+  GET_NEW_CARDS_FOR_CUSTOM_DECK: `
+    SELECT f.* FROM flashcards f
+    INNER JOIN custom_deck_cards cdc ON f.id = cdc.flashcard_id
+    WHERE cdc.custom_deck_id = ? AND f.due_date <= ? AND f.state = 'new'
+      AND f.suspended_at IS NULL
+      AND (f.buried_until IS NULL OR f.buried_until <= ?)
+      AND ${CUSTOM_DECK_SERVES}
+    ORDER BY f.due_date ASC
+  `,
+  RESET_CUSTOM_DECK_FLASHCARDS: `
+    UPDATE flashcards SET
+      state = 'new',
+      due_date = datetime('now'),
+      interval = 0,
+      repetitions = 0,
+      difficulty = 5.0,
+      stability = 0,
+      lapses = 0,
+      last_reviewed = NULL,
+      buried_until = NULL,
+      modified = ?
+    WHERE id IN (
+      SELECT flashcard_id FROM custom_deck_cards WHERE custom_deck_id = ?
+    )
+  `,
+  DELETE_REVIEW_LOGS_FOR_CUSTOM_DECK: `
+    DELETE FROM review_logs
+    WHERE flashcard_id IN (
+      SELECT flashcard_id FROM custom_deck_cards WHERE custom_deck_id = ?
+    )
+  `
+};
+
+// .core/src/services/FlashcardSynchronizer.ts
+function contentCardId(parsed) {
+  if (parsed.type === "image-occlusion-v2") {
+    return generateOcclusionV2FlashcardId(parsed.breadcrumb, occlusionImageName(parsed.imagePath), parsed.maskId);
+  }
+  const isClozeType = parsed.type === "cloze" || parsed.type === "image-occlusion";
+  const clozeOrder = parsed.clozeKeyOrder ?? parsed.clozeOrder;
+  if (parsed.type === "spatial" && parsed.edgeId) return generateSpatialFlashcardId(parsed.front, parsed.edgeId);
+  if (isClozeType && parsed.edgeId) {
+    return generateSpatialClozeFlashcardId(parsed.front, parsed.edgeId, parsed.clozeText, clozeOrder);
+  }
+  if (isClozeType) {
+    return generateClozeFlashcardId(parsed.front, parsed.clozeText, clozeOrder, parsed.sourceNodeId);
+  }
+  if (parsed.isReverse) return generateReverseFlashcardId(parsed.back, parsed.sourceNodeId);
+  return generateFlashcardId(parsed.front, parsed.sourceNodeId);
+}
+
 // .core/src/utils/frontmatter.ts
 var import_yaml = __toESM(require_dist(), 1);
 function frontmatterBody(content) {
@@ -11716,32 +13682,6 @@ function wantsReverseCards(content) {
   } catch {
     return false;
   }
-}
-
-// .core/src/utils/hash.ts
-function simpleHash(text) {
-  if (!text) {
-    return 0;
-  }
-  let hash = 0;
-  for (let i = 0; i < text.length; i++) {
-    const char = text.charCodeAt(i);
-    hash = (hash << 5) - hash + char;
-    hash = hash & hash;
-  }
-  return Math.abs(hash);
-}
-function generateFlashcardId(frontText, sourceNodeId) {
-  const suffix = sourceNodeId ? "::node:" + sourceNodeId : "";
-  return `card_${simpleHash(frontText + suffix).toString(36)}`;
-}
-function generateReverseFlashcardId(originalFrontText, sourceNodeId) {
-  const suffix = sourceNodeId ? "::node:" + sourceNodeId : "";
-  return `rcard_${simpleHash("reverse:" + originalFrontText + suffix).toString(36)}`;
-}
-function generateClozeFlashcardId(frontText, clozeText, clozeOrder, sourceNodeId) {
-  const suffix = sourceNodeId ? "::node:" + sourceNodeId : "";
-  return `ccard_${simpleHash("cloze:" + frontText + "::" + clozeOrder + "::" + clozeText + suffix).toString(36)}`;
 }
 
 // src/check-note.ts
@@ -11842,15 +13782,8 @@ function withReverseCards(cards, reverse) {
   const reversed = cards.filter((card) => card.back && !NO_REVERSE.has(card.type) && !card.edgeId).map((card) => ({ ...card, front: card.back, back: card.front, isReverse: true }));
   return [...cards, ...reversed];
 }
-function contentId(card) {
-  if (card.isReverse) return generateReverseFlashcardId(card.back);
-  if (card.type === "cloze" || card.type === "image-occlusion") {
-    return generateClozeFlashcardId(card.front, card.clozeText ?? "", card.clozeOrder ?? 0);
-  }
-  return generateFlashcardId(card.front);
-}
-function identityOf(card) {
-  return card.anchorKey ? `marker:${card.anchorKey}${card.isReverse ? ":r" : ""}` : contentId(card);
+function identityOf2(card) {
+  return card.anchorKey ? `marker:${card.anchorKey}${card.isReverse ? ":r" : ""}` : contentCardId(card);
 }
 function parseNote(content, options, deckName) {
   const cards = FlashcardParser.parseInNoteOrder(content, options.levels, deckName, options.cloze, false);
@@ -11896,14 +13829,14 @@ function otherDeckIds(vault, ownFiles, settings, options) {
     if (!content.includes(bareTag) || !noteDeckTag(content, settings.deckTag)) continue;
     for (const card of parseNote(content, options, basename(file, ".md"))) {
       const carried = card.anchorKey && isIdKey(card.anchorKey) ? cardIdForKey(card.anchorKey) : null;
-      for (const id of [carried, contentId(card)]) if (id && !ids.has(id)) ids.set(id, path);
+      for (const id of [carried, contentCardId(card)]) if (id && !ids.has(id)) ids.set(id, path);
     }
   }
   return ids;
 }
 function diffAgainst(previous, current) {
-  const before = new Map(previous.map((card) => [identityOf(card), card]));
-  const after = new Map(current.map((card) => [identityOf(card), card]));
+  const before = new Map(previous.map((card) => [identityOf2(card), card]));
+  const after = new Map(current.map((card) => [identityOf2(card), card]));
   const diff = { kept: 0, reworded: [], added: [], removed: [], removedWithHistory: [] };
   for (const [identity, card] of after) {
     const old = before.get(identity);
@@ -11967,11 +13900,11 @@ function check(options) {
   }
   const markerOwners = /* @__PURE__ */ new Map();
   const entries = cards.map((card, index) => {
-    let identity = identityOf(card);
+    let identity = identityOf2(card);
     const owner = card.anchorKey ? markerOwners.get(identity) : void 0;
     if (owner !== void 0) {
       errors.push(`Cards ${owner} and ${index + 1} carry the same marker, so Decks treats card ${index + 1} as a new card. Keep the marker only on the card it came from.`);
-      identity = contentId(card);
+      identity = contentCardId(card);
     } else if (card.anchorKey) markerOwners.set(identity, index + 1);
     return {
       number: index + 1,
@@ -12002,7 +13935,7 @@ function check(options) {
     const elsewhere = otherDeckIds(vault, ownFiles, settings, options);
     for (const [index, card] of cards.entries()) {
       if (card.anchorKey) continue;
-      const other = elsewhere.get(contentId(card));
+      const other = elsewhere.get(contentCardId(card));
       if (other) {
         errors.push(`Card ${index + 1}'s front "${oneLine(card.front, 50)}" is already a card in "${other}". Decks treats them as one card, which stays in that deck. Add context to the front to make it a card of its own.`);
       }

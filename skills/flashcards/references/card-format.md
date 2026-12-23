@@ -86,6 +86,9 @@ The ==Sun== is the star at the centre of the solar system. The largest planet is
   almost nothing.
 - Blank the part the user needs to produce, not filler words.
 - Cloze works in table cells and inside `$…$` maths.
+- Cloze works in fenced code blocks too: `x = ==5==` blanks the `5`. A comparison such as
+  `a == b` stays code. The markers must touch the text, with no letter, digit or closing
+  bracket right before them. Inline code never holds a blank.
 - Every `==highlight==` in a deck note becomes a card. A highlight in a question card's answer
   turns that card into a cloze card, so don't use highlights to emphasise text. Use **bold** or
   *italic* for that.

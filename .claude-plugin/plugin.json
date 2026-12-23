@@ -1,7 +1,7 @@
 {
   "name": "decksmd",
   "displayName": "DecksMD",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Make flashcards from your conversation or documents, edit them in the chat, and save them to your Obsidian vault as a DecksMD deck.",
   "author": {
     "name": "DecksMD",
